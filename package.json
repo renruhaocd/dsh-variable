@@ -58,7 +58,7 @@
     }
   },
   "engines": {
-    "dsh": "^0.3.0-rc.5"
+    "dsh": ">=0.3.0-rc.5"
   },
   "scripts": {
     "check": "node --check index.js && node --check core.js && node --check client.js",
