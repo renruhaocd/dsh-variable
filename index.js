@@ -28,6 +28,7 @@ import {
   filterIssuesForWorkspace,
   issue,
   maskForClient,
+  mergeGroups,
   parseImportDocument,
   parseStoredConfig,
   renderLoadFailure,
@@ -46,7 +47,7 @@ export const ROUTE_PATH = '/api/dsh-variable/variables';
 /** Export downloads the complete configuration, including secret values. */
 export const EXPORT_ROUTE_PATH = '/api/dsh-variable/export';
 
-/** Overwrite import validates a complete exported document and persists it. */
+/** Merge import validates an exported document and appends it to stored groups. */
 export const IMPORT_ROUTE_PATH = '/api/dsh-variable/import';
 
 /** Stable prompt-section name: it identifies this contribution across reloads and forks. */
@@ -477,7 +478,7 @@ async function handleExportToDirectory(ctx, config, request) {
   return json({ ok: true, cancelled: false, filename, path: target });
 }
 
-/** POST: validate a complete exported document and overwrite every group. */
+/** POST: validate an exported document and merge it into the current groups. */
 async function handleImport(ctx, config, request) {
   if (request.method !== 'POST') {
     return json(failure('METHOD_NOT_ALLOWED', '不支持的请求方法。'), 405);
@@ -499,9 +500,43 @@ async function handleImport(ctx, config, request) {
       400,
     );
   }
-  const persistFailure = await persistVariables(ctx, serializeConfig(parsed.groups));
+  let currentGroups;
+  try {
+    const loaded = loadGroups(ctx, config);
+    if (loaded.loadError !== null) {
+      return json(failure('STORED_UNREADABLE', '已保存的变量配置无法读取，无法合并导入。'), 500);
+    }
+    currentGroups = loaded.groups;
+  } catch {
+    return json(failure('STORED_UNREADABLE', '读取变量配置失败，无法合并导入。'), 500);
+  }
+  const merged = mergeGroups(currentGroups, parsed.groups);
+  // A matched local workspace keeps its current title as the group-name
+  // snapshot; imported snapshots matter only for workspaces absent here.
+  const liveNames = new Map(workspaceList(ctx).map((workspace) => [workspace.id, workspace.title]));
+  const named = merged.map((group) => (
+    group.kind === 'workspace' && liveNames.has(group.workspaceId)
+      ? { ...group, name: liveNames.get(group.workspaceId) }
+      : group
+  ));
+  const validated = validateGroups(named);
+  if (!validated.ok) {
+    return json(
+      failure('IMPORT_INVALID', validated.errors[0]?.message ?? '合并后的变量配置无效。', {
+        errors: validated.errors,
+      }),
+      400,
+    );
+  }
+  const text = serializeConfig(validated.groups);
+  if (text.length > LIMITS.storedMaxLength) {
+    return json(failure('IMPORT_INVALID', '合并后的变量配置总长度超出上限。', {
+      errors: [issue('stored_too_long')],
+    }), 400);
+  }
+  const persistFailure = await persistVariables(ctx, text);
   if (persistFailure !== null) return persistFailure;
-  return json(buildClientState(ctx, parsed.groups, { issues: [], loadError: null }));
+  return json(buildClientState(ctx, validated.groups, { issues: [], loadError: null }));
 }
 
 async function handle(ctx, config, request) {
