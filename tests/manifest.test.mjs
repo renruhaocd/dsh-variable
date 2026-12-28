@@ -25,3 +25,7 @@ test('the package is ready to publish and to be listed', () => {
   assert.ok(manifest.files.includes('client.js'));
   assert.equal(manifest.publishConfig?.access, 'public');
 });
+
+test('declares compatibility from DSH 0.3.0-rc.5 onward, including newer prereleases', () => {
+  assert.equal(manifest.engines?.dsh, '>=0.3.0-rc.5');
+});
