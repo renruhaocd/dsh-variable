@@ -6,7 +6,13 @@
  * ordinary configuration field), and exposes the registered route and prompt
  * section so a test can act as the browser and as a model request.
  */
-import { apply, ROUTE_PATH, SECTION_NAME } from '../../index.js';
+import {
+  apply,
+  EXPORT_ROUTE_PATH,
+  IMPORT_ROUTE_PATH,
+  ROUTE_PATH,
+  SECTION_NAME,
+} from '../../index.js';
 
 export function createHost(options = {}) {
   const state = {
@@ -16,9 +22,25 @@ export function createHost(options = {}) {
     sections: new Map(),
     persistError: options.persistError ?? null,
     entryThrows: options.entryThrows === true,
-    services: { connection: true, systemPrompt: true, configEditor: true, ...(options.services ?? {}) },
+    services: {
+      connection: true,
+      systemPrompt: true,
+      configEditor: true,
+      workspaceRegistry: true,
+      sessions: options.sessions !== undefined,
+      ...(options.services ?? {}),
+    },
   };
   let instance = null;
+  const workspaces = (options.workspaces ?? []).map((workspace) => ({
+    id: workspace.id,
+    title: workspace.title,
+    sessionIds: [...(workspace.sessions ?? workspace.sessionIds ?? [])],
+  }));
+  const liveSessions = new Map((options.sessions ?? []).map((session) => [
+    session.id,
+    { id: session.id, header: { id: session.id, parentSession: session.parentSession } },
+  ]));
 
   function build() {
     const entry = { options: { id: 'dsh-variable', name: 'dsh-variable', config: { ...state.profile } } };
@@ -47,6 +69,24 @@ export function createHost(options = {}) {
             if (state.sections.get(definition.name) === definition) state.sections.delete(definition.name);
           };
         },
+      },
+      workspaceRegistry: {
+        list: () => workspaces.map((workspace) => ({
+          id: workspace.id,
+          title: workspace.title,
+          sessionIds: workspace.sessionIds,
+        })),
+        resolveBySession: (sessionId) => {
+          const workspace = workspaces.find((candidate) => candidate.sessionIds.includes(sessionId));
+          return workspace === undefined ? undefined : {
+            id: workspace.id,
+            title: workspace.title,
+            sessionIds: workspace.sessionIds,
+          };
+        },
+      },
+      sessions: {
+        get: (sessionId) => liveSessions.get(sessionId),
       },
       configEditor: {
         entries: () => [entry],
@@ -112,12 +152,33 @@ export function createHost(options = {}) {
       const response = await route.fetch(new Request(`http://host${ROUTE_PATH}${query}`, init));
       return { status: response.status, data: await response.json() };
     },
+    /** Download the complete export document through the real route. */
+    async export() {
+      const route = state.routes.get(EXPORT_ROUTE_PATH);
+      if (route === undefined) throw new Error('export route is not registered');
+      const response = await route.fetch(new Request(`http://host${EXPORT_ROUTE_PATH}`, { method: 'GET' }));
+      const text = await response.text();
+      let data = null;
+      try { data = JSON.parse(text); } catch { data = null; }
+      return { status: response.status, text, data };
+    },
+    /** Overwrite the configuration with the content of an exported file. */
+    async import(text) {
+      const route = state.routes.get(IMPORT_ROUTE_PATH);
+      if (route === undefined) throw new Error('import route is not registered');
+      const response = await route.fetch(new Request(`http://host${IMPORT_ROUTE_PATH}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ content: text }),
+      }));
+      return { status: response.status, data: await response.json() };
+    },
     /** The registered prompt-section definition, or undefined. */
     section: () => state.sections.get(SECTION_NAME),
     /** What one model request would receive from this plugin's section. */
-    prompt: () => {
+    prompt: (context = {}) => {
       const definition = state.sections.get(SECTION_NAME);
-      return definition === undefined ? null : definition.text({});
+      return definition === undefined ? null : definition.text(context);
     },
   };
 }

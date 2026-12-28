@@ -7,12 +7,28 @@ import { byTestId, findAll, textOf } from './helpers/mini-react.mjs';
 
 const SECRET = 'sk-do-not-leak-9f3a';
 const SECRET_MASK = '••••••••••';
+const savedGlobal = (host) => {
+  const saved = JSON.parse(host.saved());
+  return Array.isArray(saved) ? saved : saved.global.variables;
+};
 
 /** Route the page's fetch calls to the fake Host. */
 function fetchFromHost(host, { dropPostResponse = false } = {}) {
   return async (url, init = {}) => {
     const method = init.method ?? 'GET';
     const body = init.body === undefined ? undefined : JSON.parse(init.body);
+    if (typeof url === 'string' && url.startsWith('/api/dsh-variable/export')) {
+      const exported = await host.export();
+      return new Response(exported.text, {
+        status: exported.status, headers: { 'content-type': 'application/json; charset=utf-8' },
+      });
+    }
+    if (typeof url === 'string' && url.startsWith('/api/dsh-variable/import')) {
+      const imported = await host.import(body?.content ?? '');
+      return new Response(JSON.stringify(imported.data), {
+        status: imported.status, headers: { 'content-type': 'application/json' },
+      });
+    }
     const query = typeof url === 'string' && url.includes('?') ? url.slice(url.indexOf('?')) : '';
     const { status, data } = await host.request(method, body, query);
     // The Host reloads the plugin while it writes; a dropped response models a
@@ -46,6 +62,11 @@ async function addVariable(page, tree, { name, value, type = 'string', descripti
   tree = await fill(page, tree, 'field-value', value);
   if (description !== undefined) tree = await fill(page, tree, 'field-description', description);
   byTestId(tree, 'commit').props.onClick();
+  return page.harness.settle();
+}
+
+async function switchGroup(page, tree, id) {
+  byTestId(tree, 'group-select').props.onChange({ target: { value: id } });
   return page.harness.settle();
 }
 
@@ -231,7 +252,7 @@ test('search and pagination work together and editing uses the original row inde
   tree = await page.harness.settle();
   byTestId(tree, 'save').props.onClick();
   tree = await page.harness.settle();
-  assert.equal(JSON.parse(host.saved())[12].value, 'updated');
+  assert.equal(savedGlobal(host)[12].value, 'updated');
   await page.restore();
 });
 
@@ -318,7 +339,7 @@ test('add, edit, delete and save through the page', async () => {
   tree = await page.harness.settle();
   assert.equal(textOf(byTestId(tree, 'notice')), '已保存，后续请求将使用新的变量配置。');
   assert.equal(byTestId(tree, 'unsaved'), undefined);
-  assert.deepEqual(JSON.parse(host.saved()), [
+  assert.deepEqual(savedGlobal(host), [
     { name: 'project_name', type: 'string', value: 'Renamed App', description: 'the product', enabled: true },
   ]);
   assert.match(host.prompt(), /- project_name \(string\) = "Renamed App"/);
@@ -385,7 +406,7 @@ test('a secret the user types stays masked in the list and reaches the model on 
   byTestId(tree, 'save').props.onClick();
   tree = await page.harness.settle();
   assert.equal(textOf(byTestId(tree, 'notice')), '已保存，后续请求将使用新的变量配置。');
-  assert.equal(JSON.parse(host.saved())[0].value, SECRET);
+  assert.equal(savedGlobal(host)[0].value, SECRET);
   assert.match(host.prompt(), new RegExp(`- api_token \\(secret\\) = "${SECRET}"`));
   assert.doesNotMatch(JSON.stringify(tree), new RegExp(SECRET));
 
@@ -427,7 +448,7 @@ test('a secret row keeps its stored value when it is saved untouched', async () 
   byTestId(tree, 'save').props.onClick();
   tree = await page.harness.settle();
   assert.equal(textOf(byTestId(tree, 'notice')), '已保存，后续请求将使用新的变量配置。');
-  const stored = JSON.parse(host.saved());
+  const stored = savedGlobal(host);
   assert.equal(stored[0].value, SECRET);
   assert.equal(stored[1].value, 'Renamed App');
   assert.doesNotMatch(JSON.stringify(tree), new RegExp(SECRET));
@@ -464,7 +485,7 @@ test('a stored secret is loaded as dots in the edit dialog and can be shown', as
   assert.equal(rows(tree).length, 1);
   byTestId(tree, 'save').props.onClick();
   tree = await page.harness.settle();
-  const stored = JSON.parse(host.saved());
+  const stored = savedGlobal(host);
   assert.equal(stored[0].name, 'api_token');
   assert.equal(stored[0].value, 'rotated-secret');
   await page.restore();
@@ -556,7 +577,7 @@ test('a secret that cannot be loaded keeps the leave-empty fallback', async () =
   assert.equal(rows(tree).length, 1);
   byTestId(tree, 'save').props.onClick();
   tree = await page.harness.settle();
-  const stored = JSON.parse(host.saved());
+  const stored = savedGlobal(host);
   assert.equal(stored[0].value, SECRET);
   assert.equal(stored[0].description, '新的说明');
   await page.restore();
@@ -700,7 +721,7 @@ test('a dropped save response is confirmed by re-reading the configuration', asy
   tree = await page.harness.settle();
   assert.equal(textOf(byTestId(tree, 'notice')), '已保存，后续请求将使用新的变量配置。');
   assert.equal(byTestId(tree, 'unsaved'), undefined);
-  assert.equal(JSON.parse(host.saved()).length, 1);
+  assert.equal(savedGlobal(host).length, 1);
   await page.restore();
 });
 
@@ -760,5 +781,470 @@ test('entries the Host could not load are shown without their values', async () 
   assert.match(textOf(issues), /不支持的变量类型/);
   assert.match(textOf(issues), /保存后这些条目会被移除/);
   assert.doesNotMatch(JSON.stringify(tree), new RegExp(SECRET));
+  await page.restore();
+});
+
+test('the title row puts import and export at the far right and starts with one enabled default group', async () => {
+  const host = createHost({
+    config: { variables: JSON.stringify([{ name: 'project_name', type: 'string', value: 'My App', enabled: true }]) },
+  });
+  const page = mountPage({ fetchImpl: fetchFromHost(host) });
+  const tree = await page.harness.settle();
+  const heading = findAll(tree, (element) => element.props?.className === 'dshv-heading')[0];
+  assert.ok(heading, 'the title has its own heading row');
+  const headingChildren = heading.props.children;
+  assert.equal(textOf(headingChildren[0]), '变量配置');
+  assert.equal(headingChildren[1].props.className, 'dshv-heading-actions');
+  const headingButtons = findAll(heading, (element) => element.type === 'button');
+  assert.deepEqual(headingButtons.map((button) => button.props['data-testid']), ['import', 'export']);
+  assert.deepEqual(headingButtons.map((button) => textOf(button)), ['导入', '导出']);
+  assert.equal(headingButtons.every((button) => button.props.disabled === false), true);
+
+  assert.equal(byTestId(tree, 'group-select').props.value, 'global');
+  assert.deepEqual(
+    findAll(byTestId(tree, 'group-select'), (element) => element.type === 'option').map((option) => textOf(option)),
+    ['全局（默认）'],
+  );
+  const panel = byTestId(tree, 'group-panel');
+  assert.equal(panel.props['data-group-id'], 'global');
+  assert.equal(panel.props['data-enabled'], 'true');
+  assert.equal(textOf(byTestId(tree, 'group-name')), '全局（默认）');
+  assert.equal(byTestId(tree, 'group-toggle').props['aria-checked'], 'true');
+  assert.equal(byTestId(tree, 'group-toggle').props['aria-label'], '启用分组 全局（默认）');
+  assert.equal(byTestId(tree, 'group-disabled-note'), undefined);
+  assert.equal(byTestId(tree, 'group-missing-note'), undefined);
+  await page.restore();
+});
+
+test('existing workspaces can become same-named groups, each with its own variable list', async () => {
+  const host = createHost({
+    config: {
+      variables: JSON.stringify([{ name: 'global_var', type: 'string', value: 'GLOBAL', description: '', enabled: true }]),
+    },
+    workspaces: [
+      { id: 'alpha', title: 'Alpha Project', sessions: ['s-alpha'] },
+      { id: 'beta', title: 'Beta Project', sessions: ['s-beta'] },
+    ],
+  });
+  const page = mountPage({ fetchImpl: fetchFromHost(host) });
+  let tree = await page.harness.settle();
+
+  byTestId(tree, 'new-group').props.onClick();
+  tree = await page.harness.settle();
+  assert.equal(byTestId(tree, 'group-dialog').props.role, 'dialog');
+  assert.equal(byTestId(tree, 'group-workspace-select').props.value, 'alpha');
+  assert.deepEqual(
+    findAll(byTestId(tree, 'group-workspace-select'), (element) => element.type === 'option')
+      .map((option) => textOf(option)),
+    ['Alpha Project', 'Beta Project'],
+  );
+  byTestId(tree, 'confirm-group').props.onClick();
+  tree = await page.harness.settle();
+  assert.equal(byTestId(tree, 'group-dialog'), undefined);
+  assert.equal(byTestId(tree, 'group-select').props.value, 'ws:alpha');
+  assert.equal(textOf(byTestId(tree, 'group-name')), 'Alpha Project');
+  assert.ok(byTestId(tree, 'empty'), 'the new group starts empty');
+  assert.equal(textOf(byTestId(tree, 'count')), '0 / 100 条');
+
+  tree = await addVariable(page, tree, { name: 'alpha_var', value: 'A' });
+  assert.equal(rows(tree).length, 1);
+  byTestId(tree, 'save').props.onClick();
+  tree = await page.harness.settle();
+  let saved = JSON.parse(host.saved());
+  assert.equal(saved.global.variables[0].name, 'global_var');
+  assert.equal(saved.workspaces[0].workspaceId, 'alpha');
+  assert.equal(saved.workspaces[0].name, 'Alpha Project');
+  assert.equal(saved.workspaces[0].enabled, true);
+  assert.equal(saved.workspaces[0].variables[0].value, 'A');
+
+  // The second group can only choose the workspace that has no group yet.
+  byTestId(tree, 'new-group').props.onClick();
+  tree = await page.harness.settle();
+  assert.deepEqual(
+    findAll(byTestId(tree, 'group-workspace-select'), (element) => element.type === 'option')
+      .map((option) => textOf(option)),
+    ['Beta Project'],
+  );
+  byTestId(tree, 'confirm-group').props.onClick();
+  tree = await page.harness.settle();
+  tree = await addVariable(page, tree, { name: 'beta_var', value: 'B' });
+  byTestId(tree, 'save').props.onClick();
+  tree = await page.harness.settle();
+  saved = JSON.parse(host.saved());
+  assert.deepEqual(saved.workspaces.map((group) => group.workspaceId), ['alpha', 'beta']);
+  assert.equal(saved.workspaces[1].variables[0].name, 'beta_var');
+
+  // Switching groups changes the visible list, while the default group is intact.
+  tree = await switchGroup(page, tree, 'global');
+  assert.deepEqual(rows(tree).map((_, index) => nameOfRow(tree, index)), ['global_var']);
+  assert.equal(textOf(byTestId(tree, 'count')), '1 / 100 条');
+  tree = await switchGroup(page, tree, 'ws:alpha');
+  assert.deepEqual(rows(tree).map((_, index) => nameOfRow(tree, index)), ['alpha_var']);
+  assert.doesNotMatch(JSON.stringify(tree), /beta_var/);
+
+  // Every workspace now has a group.
+  byTestId(tree, 'new-group').props.onClick();
+  tree = await page.harness.settle();
+  assert.ok(byTestId(tree, 'group-empty'));
+  assert.equal(byTestId(tree, 'confirm-group').props.disabled, true);
+  byTestId(tree, 'cancel-group').props.onClick();
+  tree = await page.harness.settle();
+
+  const alphaPrompt = host.prompt({ session: { id: 's-alpha', header: { id: 's-alpha' } } });
+  assert.match(alphaPrompt, /- global_var \(string\) = "GLOBAL"/);
+  assert.match(alphaPrompt, /- alpha_var \(string\) = "A"/);
+  assert.doesNotMatch(alphaPrompt, /beta_var/);
+  const betaPrompt = host.prompt({ session: { id: 's-beta', header: { id: 's-beta' } } });
+  assert.match(betaPrompt, /- beta_var \(string\) = "B"/);
+  assert.doesNotMatch(betaPrompt, /alpha_var/);
+  await page.restore();
+});
+
+test('group and variable switches stay independent, and a disabled group blocks every variable in it', async () => {
+  const host = createHost({
+    config: {
+      variables: JSON.stringify({
+        version: 2,
+        global: {
+          enabled: true,
+          variables: [{ name: 'global_var', type: 'string', value: 'G', description: '', enabled: true }],
+        },
+        workspaces: [{
+          workspaceId: 'alpha', name: 'Alpha Project', enabled: true,
+          variables: [{ name: 'alpha_var', type: 'string', value: 'A', description: '', enabled: true }],
+        }],
+      }),
+    },
+    workspaces: [{ id: 'alpha', title: 'Alpha Project', sessions: ['s-alpha'] }],
+  });
+  const page = mountPage({ fetchImpl: fetchFromHost(host) });
+  let tree = await page.harness.settle();
+  tree = await switchGroup(page, tree, 'ws:alpha');
+
+  byTestId(tree, 'group-toggle').props.onClick();
+  tree = await page.harness.settle();
+  assert.equal(byTestId(tree, 'group-toggle').props['aria-checked'], 'false');
+  assert.equal(byTestId(tree, 'toggle-0').props['aria-checked'], 'true',
+    'turning the group off does not rewrite the variable switch');
+  assert.match(textOf(byTestId(tree, 'group-disabled-note')), /单个变量的开关保持不变/);
+  byTestId(tree, 'save').props.onClick();
+  tree = await page.harness.settle();
+  let saved = JSON.parse(host.saved());
+  assert.equal(saved.workspaces[0].enabled, false);
+  assert.equal(saved.workspaces[0].variables[0].enabled, true);
+  assert.doesNotMatch(host.prompt({ session: { id: 's-alpha', header: { id: 's-alpha' } } }), /alpha_var/);
+
+  // With the group still off, turn the variable off too; then turn the group
+  // back on. The variable stays off: group enable never overrides a variable.
+  byTestId(tree, 'toggle-0').props.onClick();
+  tree = await page.harness.settle();
+  assert.equal(byTestId(tree, 'toggle-0').props['aria-checked'], 'false');
+  byTestId(tree, 'group-toggle').props.onClick();
+  tree = await page.harness.settle();
+  assert.equal(byTestId(tree, 'group-toggle').props['aria-checked'], 'true');
+  assert.equal(byTestId(tree, 'toggle-0').props['aria-checked'], 'false',
+    'turning the group back on does not turn its variables on');
+  byTestId(tree, 'save').props.onClick();
+  tree = await page.harness.settle();
+  saved = JSON.parse(host.saved());
+  assert.equal(saved.workspaces[0].enabled, true);
+  assert.equal(saved.workspaces[0].variables[0].enabled, false);
+  assert.doesNotMatch(host.prompt({ session: { id: 's-alpha', header: { id: 's-alpha' } } }), /alpha_var/);
+
+  byTestId(tree, 'toggle-0').props.onClick();
+  tree = await page.harness.settle();
+  byTestId(tree, 'save').props.onClick();
+  tree = await page.harness.settle();
+  assert.match(host.prompt({ session: { id: 's-alpha', header: { id: 's-alpha' } } }), /alpha_var/);
+  await page.restore();
+});
+
+test('a group for a missing workspace is visible, switchable and preserved by Save', async () => {
+  const host = createHost({
+    config: {
+      variables: JSON.stringify({
+        version: 2,
+        global: { enabled: true, variables: [] },
+        workspaces: [{
+          workspaceId: 'gone', name: 'Gone Project', enabled: true,
+          variables: [{ name: 'kept', type: 'string', value: 'K', description: '', enabled: true }],
+        }],
+      }),
+    },
+    workspaces: [],
+  });
+  const page = mountPage({ fetchImpl: fetchFromHost(host) });
+  let tree = await page.harness.settle();
+  tree = await switchGroup(page, tree, 'ws:gone');
+  assert.equal(textOf(byTestId(tree, 'group-name')), 'Gone Project');
+  assert.ok(byTestId(tree, 'group-missing-note'));
+  assert.match(textOf(byTestId(tree, 'group-select')), /Gone Project（工作区不存在）/);
+  assert.equal(rows(tree).length, 1);
+  byTestId(tree, 'group-toggle').props.onClick();
+  tree = await page.harness.settle();
+  byTestId(tree, 'save').props.onClick();
+  tree = await page.harness.settle();
+  const saved = JSON.parse(host.saved());
+  assert.equal(saved.workspaces.length, 1);
+  assert.equal(saved.workspaces[0].workspaceId, 'gone');
+  assert.equal(saved.workspaces[0].name, 'Gone Project');
+  assert.equal(saved.workspaces[0].enabled, false);
+  assert.equal(saved.workspaces[0].variables[0].value, 'K');
+  await page.restore();
+});
+
+test('discard summary includes group-level changes without exposing values', async () => {
+  const host = createHost({
+    config: {
+      variables: JSON.stringify({
+        version: 2,
+        global: { enabled: true, variables: [] },
+        workspaces: [{ workspaceId: 'alpha', name: 'Old', enabled: true, variables: [] }],
+      }),
+    },
+    workspaces: [{ id: 'alpha', title: 'Alpha Project', sessions: [] }],
+  });
+  const page = mountPage({ fetchImpl: fetchFromHost(host) });
+  let tree = await page.harness.settle();
+  tree = await switchGroup(page, tree, 'ws:alpha');
+  byTestId(tree, 'group-toggle').props.onClick();
+  tree = await page.harness.settle();
+  byTestId(tree, 'reset').props.onClick();
+  tree = await page.harness.settle();
+  assert.deepEqual(
+    findAll(tree, (element) => element.props?.['data-testid'] === 'discard-change').map((element) => textOf(element)),
+    ['切换分组「Alpha Project」的启用状态'],
+  );
+  byTestId(tree, 'cancel-discard').props.onClick();
+  await page.harness.settle();
+  await page.restore();
+});
+
+test('import asks for overwrite confirmation, cancels safely and replaces everything on confirm', async () => {
+  const exportedText = (await createHost({
+    config: {
+      variables: JSON.stringify({
+        version: 2,
+        global: {
+          enabled: true,
+          variables: [
+            { name: 'global_new', type: 'string', value: 'GLOBAL-NEW', description: '', enabled: true },
+            { name: 'api_token', type: 'secret', value: SECRET, description: '', enabled: true },
+          ],
+        },
+        workspaces: [
+          {
+            workspaceId: 'alpha', name: 'Old Alpha Name', enabled: false,
+            variables: [{ name: 'alpha_var', type: 'string', value: 'A', description: '', enabled: true }],
+          },
+          {
+            workspaceId: 'gone', name: 'Gone Project', enabled: true,
+            variables: [{ name: 'kept', type: 'string', value: 'K', description: '', enabled: false }],
+          },
+        ],
+      }),
+    },
+    workspaces: [{ id: 'alpha', title: 'Alpha Live', sessions: ['s-alpha'] }],
+  }).export()).text;
+
+  const host = createHost({
+    config: {
+      variables: JSON.stringify([{ name: 'old_var', type: 'string', value: 'OLD', description: '', enabled: true }]),
+    },
+    workspaces: [{ id: 'alpha', title: 'Alpha Live', sessions: ['s-alpha'] }],
+  });
+  const page = mountPage({ fetchImpl: fetchFromHost(host) });
+  const previousPicker = globalThis.showOpenFilePicker;
+  globalThis.showOpenFilePicker = async () => [{
+    getFile: async () => ({
+      name: 'backup.json',
+      size: exportedText.length,
+      text: async () => exportedText,
+    }),
+  }];
+  try {
+    let tree = await page.harness.settle();
+    byTestId(tree, 'import').props.onClick();
+    tree = await page.harness.settle();
+    assert.ok(byTestId(tree, 'import-confirm'));
+    assert.equal(byTestId(tree, 'import-confirm').props.role, 'dialog');
+    assert.match(textOf(byTestId(tree, 'import-confirm-text')), /backup\.json/);
+    assert.match(textOf(byTestId(tree, 'import-confirm-text')), /覆盖当前全部变量配置/);
+    assert.match(textOf(byTestId(tree, 'import-confirm')), /不是合并/);
+    assert.match(textOf(byTestId(tree, 'import-confirm')), /尚未保存的修改也会被丢弃/);
+    assert.equal(textOf(byTestId(tree, 'confirm-import')), '确认覆盖导入');
+    assert.equal(savedGlobal(host)[0].name, 'old_var', 'nothing is imported before confirmation');
+
+    byTestId(tree, 'cancel-import').props.onClick();
+    tree = await page.harness.settle();
+    assert.equal(byTestId(tree, 'import-confirm'), undefined);
+    assert.equal(savedGlobal(host)[0].name, 'old_var');
+
+    // An unsaved local edit is warned about and removed by the confirmed import.
+    tree = await addVariable(page, tree, { name: 'unsaved_local', value: 'LOCAL' });
+    assert.ok(byTestId(tree, 'unsaved'));
+    byTestId(tree, 'import').props.onClick();
+    tree = await page.harness.settle();
+    byTestId(tree, 'confirm-import').props.onClick();
+    tree = await page.harness.settle();
+    assert.equal(byTestId(tree, 'import-confirm'), undefined);
+    assert.equal(byTestId(tree, 'unsaved'), undefined);
+    assert.match(textOf(byTestId(tree, 'notice')), /已覆盖导入/);
+
+    const saved = JSON.parse(host.saved());
+    assert.equal(saved.global.enabled, true);
+    assert.deepEqual(saved.global.variables.map((item) => item.name), ['global_new', 'api_token']);
+    assert.equal(saved.global.variables[1].value, SECRET);
+    assert.equal(saved.workspaces[0].enabled, false);
+    assert.equal(saved.workspaces[0].variables[0].name, 'alpha_var');
+    assert.equal(saved.workspaces[1].workspaceId, 'gone');
+    assert.equal(saved.workspaces[1].variables[0].enabled, false);
+    assert.doesNotMatch(JSON.stringify(tree), new RegExp(SECRET));
+
+    tree = await switchGroup(page, tree, 'ws:alpha');
+    assert.equal(textOf(byTestId(tree, 'group-name')), 'Alpha Live');
+    assert.equal(byTestId(tree, 'group-toggle').props['aria-checked'], 'false');
+    tree = await switchGroup(page, tree, 'ws:gone');
+    assert.match(textOf(byTestId(tree, 'group-select')), /Gone Project（工作区不存在）/);
+    assert.ok(byTestId(tree, 'group-missing-note'));
+    assert.match(host.prompt({ session: { id: 's-alpha', header: { id: 's-alpha' } } }),
+      /- global_new \(string\) = "GLOBAL-NEW"/);
+  } finally {
+    if (previousPicker === undefined) delete globalThis.showOpenFilePicker;
+    else globalThis.showOpenFilePicker = previousPicker;
+    await page.restore();
+  }
+});
+
+test('an invalid import keeps the dialog open with an error and leaves the stored groups untouched', async () => {
+  const host = createHost({
+    config: { variables: JSON.stringify([{ name: 'old_var', type: 'string', value: 'OLD', enabled: true }]) },
+  });
+  const page = mountPage({ fetchImpl: fetchFromHost(host) });
+  const previousPicker = globalThis.showOpenFilePicker;
+  globalThis.showOpenFilePicker = async () => [{
+    getFile: async () => ({ name: 'broken.json', size: 8, text: async () => '{not json' }),
+  }];
+  try {
+    let tree = await page.harness.settle();
+    byTestId(tree, 'import').props.onClick();
+    tree = await page.harness.settle();
+    byTestId(tree, 'confirm-import').props.onClick();
+    tree = await page.harness.settle();
+    assert.ok(byTestId(tree, 'import-confirm'));
+    assert.match(textOf(byTestId(tree, 'import-error')), /不是有效的 JSON/);
+    assert.equal(textOf(byTestId(tree, 'confirm-import')), '确认覆盖导入');
+    assert.equal(savedGlobal(host)[0].name, 'old_var');
+    assert.equal(JSON.parse(host.saved()).length, 1, 'the previously stored legacy configuration is unchanged');
+    byTestId(tree, 'cancel-import').props.onClick();
+    tree = await page.harness.settle();
+    assert.equal(byTestId(tree, 'import-confirm'), undefined);
+  } finally {
+    if (previousPicker === undefined) delete globalThis.showOpenFilePicker;
+    else globalThis.showOpenFilePicker = previousPicker;
+    await page.restore();
+  }
+});
+
+test('the fallback file input opens the same overwrite confirmation', async () => {
+  const host = createHost({
+    config: { variables: JSON.stringify([{ name: 'old_var', type: 'string', value: 'OLD', enabled: true }]) },
+  });
+  const page = mountPage({ fetchImpl: fetchFromHost(host) });
+  const text = (await host.export()).text;
+  try {
+    let tree = await page.harness.settle();
+    byTestId(tree, 'import-file').props.onChange({
+      target: {
+        value: 'C:\\fakepath\\selected.json',
+        files: [{ name: 'selected.json', size: text.length, text: async () => text }],
+      },
+    });
+    tree = await page.harness.settle();
+    assert.match(textOf(byTestId(tree, 'import-confirm-text')), /selected\.json/);
+    byTestId(tree, 'cancel-import').props.onClick();
+    await page.harness.settle();
+  } finally {
+    await page.restore();
+  }
+});
+
+test('export writes the complete configuration, including secrets, to the file and location chosen by the user', async () => {
+  const host = createHost({
+    config: {
+      variables: JSON.stringify({
+        version: 2,
+        global: {
+          enabled: false,
+          variables: [
+            { name: 'project_name', type: 'string', value: 'My App', description: '', enabled: true },
+            { name: 'api_token', type: 'secret', value: SECRET, description: '', enabled: true },
+          ],
+        },
+        workspaces: [{
+          workspaceId: 'alpha', name: 'Alpha Project', enabled: true,
+          variables: [{ name: 'region', type: 'string', value: 'cn', description: '', enabled: true }],
+        }],
+      }),
+    },
+    workspaces: [{ id: 'alpha', title: 'Alpha Project', sessions: [] }],
+  });
+  const page = mountPage({ fetchImpl: fetchFromHost(host) });
+  const previousPicker = globalThis.showSaveFilePicker;
+  let pickerOptions = null;
+  let written = '';
+  let closed = false;
+  globalThis.showSaveFilePicker = async (options) => {
+    pickerOptions = options;
+    return {
+      name: 'my-variables.json',
+      createWritable: async () => ({
+        write: async (text) => { written += text; },
+        close: async () => { closed = true; },
+      }),
+    };
+  };
+  try {
+    let tree = await page.harness.settle();
+    assert.equal(byTestId(tree, 'export').props.disabled, false);
+    byTestId(tree, 'export').props.onClick();
+    tree = await page.harness.settle();
+    assert.equal(closed, true);
+    assert.match(pickerOptions.suggestedName, /^dsh-variable-\d{8}-\d{6}\.json$/);
+    assert.deepEqual(pickerOptions.types[0].accept['application/json'], ['.json']);
+    const document = JSON.parse(written);
+    assert.equal(document.format, 'dsh-variable');
+    assert.equal(document.version, 2);
+    assert.equal(document.global.enabled, false);
+    assert.equal(document.global.variables[1].value, SECRET);
+    assert.equal(document.workspaces.length, 1);
+    assert.equal(document.workspaces[0].workspaceId, 'alpha');
+    assert.equal(document.workspaces[0].variables[0].value, 'cn');
+    assert.match(textOf(byTestId(tree, 'notice')), /my-variables\.json/);
+    assert.match(textOf(byTestId(tree, 'notice')), /敏感变量明文/);
+    assert.doesNotMatch(JSON.stringify(tree), new RegExp(SECRET));
+    assert.equal(host.state.restarts, 0, 'export does not rewrite the configuration');
+  } finally {
+    if (previousPicker === undefined) delete globalThis.showSaveFilePicker;
+    else globalThis.showSaveFilePicker = previousPicker;
+    await page.restore();
+  }
+});
+
+test('export is disabled while edits are unsaved and becomes available after discarding them', async () => {
+  const host = createHost({
+    config: { variables: JSON.stringify([{ name: 'saved', type: 'string', value: 'S', enabled: true }]) },
+  });
+  const page = mountPage({ fetchImpl: fetchFromHost(host) });
+  let tree = await page.harness.settle();
+  assert.equal(byTestId(tree, 'export').props.disabled, false);
+  tree = await addVariable(page, tree, { name: 'unsaved', value: 'U' });
+  assert.equal(byTestId(tree, 'export').props.disabled, true);
+  assert.match(byTestId(tree, 'export').props.title, /请先保存或放弃未保存的修改/);
+  byTestId(tree, 'reset').props.onClick();
+  tree = await page.harness.settle();
+  byTestId(tree, 'confirm-discard').props.onClick();
+  tree = await page.harness.settle();
+  assert.equal(byTestId(tree, 'export').props.disabled, false);
   await page.restore();
 });

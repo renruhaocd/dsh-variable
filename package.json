@@ -1,7 +1,7 @@
 {
   "name": "dsh-variable",
   "version": "1.0.0",
-  "description": "Settings page that configures variables the model reads before every request.",
+  "description": "Settings page for global and workspace-scoped variables injected into model requests, with group switches and JSON import/export.",
   "license": "MIT",
   "author": {
     "name": "任汝豪",
@@ -21,7 +21,9 @@
     "dsh-plugin",
     "variables",
     "settings",
-    "system-prompt"
+    "system-prompt",
+    "workspace",
+    "import-export"
   ],
   "publishConfig": {
     "access": "public"
