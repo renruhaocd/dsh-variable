@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Variables",
-    "description": "Adds a Variables page to Settings: add, edit, delete and save variables that persist in the plugin configuration. The enabled variables are read before every model request and written into the system prompt, and a saved change applies to later requests immediately. A secret value is never sent to the browser but is still provided to the model."
+    "description": "Adds a Variables page to Settings for a global default group and same-named workspace groups, with group switches plus JSON import and export. Before every model request, only enabled variables from the default group and the session's workspace group are injected; saved changes apply immediately. Secrets stay masked in lists, while exported files contain their plaintext."
   }
 }

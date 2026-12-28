@@ -1,9 +1,12 @@
 /**
  * dsh-variable — Client half.
  *
- * Registers the Settings page 「变量配置」: a list of variables with add, edit,
- * delete, enable and save, plus inline error messages. The Host owns validation
- * and persistence; this module only edits a local draft list and posts it.
+ * Registers the Settings page 「变量配置」: a global group plus one group per
+ * workspace, each with its own enable switch. The Host owns validation,
+ * workspace lookup and persistence; this module edits local drafts and posts
+ * complete groups. Import and export use the browser's file pickers; export
+ * calls the Host for a complete document, including secret plaintext, only when
+ * the user explicitly asks to save it.
  *
  * A secret's value never reaches the browser: the Host sends `value: null` and
  * `masked: true`, the row shows dots, and an untouched row is posted back with
@@ -22,10 +25,21 @@ window.__ModuleLoader__.load({
 
     const NS = 'dsh-variable';
     const API = '/api/dsh-variable/variables';
+    const EXPORT_API = '/api/dsh-variable/export';
+    const IMPORT_API = '/api/dsh-variable/import';
     const TYPES = ['string', 'number', 'boolean', 'secret'];
     const NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_.-]*$/;
     const NUMBER_PATTERN = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
-    const DEFAULT_LIMITS = { maxVariables: 100, nameMaxLength: 64, valueMaxLength: 4000, descriptionMaxLength: 200 };
+    const DEFAULT_LIMITS = {
+      maxVariables: 100,
+      maxGroups: 100,
+      nameMaxLength: 64,
+      valueMaxLength: 4000,
+      descriptionMaxLength: 200,
+      workspaceIdMaxLength: 128,
+      workspaceNameMaxLength: 256,
+      importMaxLength: 2000000,
+    };
     const PAGE_SIZE = 10;
 
     const CSS = `
@@ -33,12 +47,26 @@ window.__ModuleLoader__.load({
 .dshv-root > :not(.dshv-list-scroll):not(.dshv-mask) { flex: none; }
 .dshv-list-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding-right: 4px; }
 .dshv-title { margin: 0; font-size: 16px; font-weight: 600; }
+.dshv-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.dshv-heading-actions { display: flex; align-items: center; gap: 8px; margin-left: auto; flex: none; }
 .dshv-hint { margin: 0; color: var(--dsw-alias-label-secondary); font-size: 13px; }
 .dshv-banner { border: 1px solid var(--dsw-alias-border-l1); border-radius: var(--dsw-radius-md, 8px); padding: 8px 12px; background: var(--dsw-alias-bg-layer-1); font-size: 13px; }
 .dshv-banner[data-kind="error"] { border-color: var(--dsw-alias-state-error-primary); color: var(--dsw-alias-state-error-primary); }
 .dshv-banner[data-kind="ok"] { border-color: var(--dsw-alias-state-success-primary); color: var(--dsw-alias-state-success-primary); }
 .dshv-banner[data-kind="warn"] { border-color: var(--dsw-alias-state-warn-primary); }
 .dshv-toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.dshv-group-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.dshv-group-label { font-size: 13px; color: var(--dsw-alias-label-secondary); white-space: nowrap; }
+.dshv-select.dshv-group-select { width: auto; min-width: 180px; max-width: min(360px, 100%); flex: 0 1 auto; }
+.dshv-group-panel { border: 1px solid var(--dsw-alias-border-l1); border-radius: var(--dsw-radius-md, 8px); padding: 8px 12px; background: var(--dsw-alias-bg-layer-1); display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.dshv-group-panel[data-enabled="false"] .dshv-group-title { opacity: 0.65; }
+.dshv-group-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 220px; }
+.dshv-group-title-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.dshv-group-title { font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dshv-group-tag { font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary); border: 1px solid var(--dsw-alias-border-l1); border-radius: 999px; padding: 0 8px; white-space: nowrap; flex: none; }
+.dshv-group-switch-wrap { display: flex; align-items: center; gap: 8px; flex: none; font-size: 13px; color: var(--dsw-alias-label-secondary); }
+.dshv-group-note { font-size: 12px; color: var(--dsw-alias-label-secondary); }
+.dshv-group-note[data-kind="warn"] { color: var(--dsw-alias-state-warn-primary); }
 .dshv-search-bar { display: flex; align-items: center; gap: 8px; }
 .dshv-search { width: min(320px, 100%); }
 .dshv-pager { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
@@ -83,6 +111,7 @@ window.__ModuleLoader__.load({
 .dshv-form-label { grid-column: 1; font-size: 13px; color: var(--dsw-alias-label-secondary); white-space: nowrap; text-align: right; }
 .dshv-form-row { grid-column: 2; display: flex; align-items: center; gap: 8px; min-width: 0; }
 .dshv-form-row > .dshv-input, .dshv-form-row > .dshv-cell { flex: 1 1 auto; min-width: 0; }
+.dshv-form-row > .dshv-select { flex: 1 1 auto; width: auto; min-width: 0; }
 .dshv-form-row > .dshv-form-type { width: 96px; flex: none; }
 .dshv-form-row > .dshv-form-name { flex: 1 1 auto; }
 .dshv-form-row > .dshv-btn[data-variant="primary"] { width: 96px; flex: none; min-width: 0; padding: 0 8px; }
@@ -102,11 +131,48 @@ window.__ModuleLoader__.load({
       zh: {
         nav: '变量配置',
         title: '变量配置',
-        hint: '每次请求前读取已启用变量并写入系统提示；保存后立即生效，无需重启。',
-        modeNote: '极简模式和对话模式不注入变量；敏感值仅在编辑弹窗中按需读取，初始以圆点显示。',
+        hint: '每次请求前读取当前会话所属工作区与默认分组中已启用的变量并写入系统提示；保存后立即生效，无需重启。',
+        modeNote: '极简模式和对话模式不注入变量；敏感值仅在编辑弹窗中按需读取，导出文件则包含敏感变量明文。',
         loading: '正在加载变量…',
         loadFailed: '加载变量失败（{status}），请确认插件已启用后重试。',
-        empty: '还没有变量。点击「新增变量」添加第一条。',
+        empty: '当前分组还没有变量。点击「新增变量」添加第一条。',
+        import: '导入',
+        export: '导出',
+        exporting: '导出中…',
+        importing: '导入中…',
+        globalGroup: '全局（默认）',
+        workspaceGroup: '工作区分组',
+        groupSelectLabel: '选择分组',
+        newWorkspaceGroup: '新建工作区分组',
+        newGroupTitle: '新建工作区分组',
+        newGroupHint: '选择一个已有工作区，分组名称与工作区相同；每个工作区只能创建一个分组。',
+        groupWorkspaceLabel: '工作区',
+        groupWorkspacePlaceholder: '请选择工作区',
+        noWorkspaces: '没有可以新建分组的工作区。',
+        groupLimitReached: '分组数量已达上限（{max} 个）。',
+        createGroup: '新建分组',
+        groupEnabled: '启用分组',
+        groupEnabledFor: '启用分组 {name}',
+        groupDisabledNote: '分组已停用：组内变量均不会注入，单个变量的开关保持不变。',
+        groupMissingNote: '该工作区当前不存在：配置已保留，但不会生效。',
+        groupUnavailableSuffix: '（工作区不存在）',
+        unnamedWorkspace: '未命名工作区',
+        importConfirmTitle: '覆盖导入',
+        importConfirmText: '将使用导入文件「{name}」覆盖当前全部变量配置，包括默认分组、所有工作区分组及各分组和变量的开关状态。',
+        importConfirmReplace: '这是覆盖导入，不是合并：现有变量和分组将被完全替换，且无法撤销。',
+        importConfirmUnsaved: '当前尚未保存的修改也会被丢弃。',
+        confirmImport: '确认覆盖导入',
+        imported: '已覆盖导入，新的变量配置已保存并立即生效。',
+        importFailed: '导入失败，未能确认结果；当前配置未被覆盖，请重试。',
+        importReadFailed: '读取所选文件失败。',
+        importTooLarge: '导入文件过大，无法读取。',
+        exportNeedsSave: '请先保存或放弃未保存的修改，再导出。',
+        exported: '已导出到「{name}」。文件包含敏感变量明文，请妥善保管。',
+        downloaded: '当前环境不支持自选保存位置，已将「{name}」保存到浏览器默认下载目录。文件包含敏感变量明文，请妥善保管。',
+        exportFailed: '导出失败，未生成文件。',
+        changeGroupAdded: '新建工作区分组「{group}」',
+        changeGroupRemoved: '删除分组「{group}」',
+        changeGroupEnabled: '切换分组「{group}」的启用状态',
         add: '新增变量',
         searchPlaceholder: '搜索变量名或描述',
         searchLabel: '搜索变量名或描述',
@@ -180,26 +246,74 @@ window.__ModuleLoader__.load({
         'err.invalid_entry': '变量条目格式不正确。',
         'err.invalid_name': '变量名称不合法：只能使用字母、数字、下划线、点和连字符，且不能以数字或符号开头。',
         'err.name_too_long': '变量名称最长 {max} 个字符。',
-        'err.duplicate_name': '变量名称重复：每个变量名称只能出现一次。',
+        'err.duplicate_name': '变量名称重复：同一分组内的变量名称只能出现一次。',
         'err.invalid_type': '不支持的变量类型。',
         'err.empty_value': '变量值不能为空。',
         'err.invalid_number': '变量值不是有效的数字。',
         'err.invalid_boolean': '布尔变量的值只能是 true 或 false。',
         'err.value_too_long': '变量值最长 {max} 个字符。',
         'err.description_too_long': '变量说明最长 {max} 个字符。',
-        'err.too_many_variables': '变量数量超过上限 {max} 条。',
-        'err.stored_invalid': '已保存的变量配置不是有效的 JSON 数组，请重新保存。',
+        'err.too_many_variables': '分组中的变量数量超过上限 {max} 条。',
+        'err.stored_invalid': '已保存的变量配置不是有效的配置格式，请重新保存。',
         'err.stored_too_long': '已保存的变量配置过长，已忽略。',
         'err.stored_unreadable': '读取变量配置失败。',
+        'err.invalid_group': '分组格式不正确。',
+        'err.missing_global': '缺少默认分组。',
+        'err.duplicate_group': '分组重复：同一工作区只能有一个分组，默认分组也只能有一个。',
+        'err.too_many_groups': '分组数量超过上限 {max} 个。',
+        'err.invalid_workspace_id': '工作区标识不合法。',
+        'err.group_name_too_long': '分组名称最长 {max} 个字符。',
+        'err.invalid_group_enabled': '分组启用状态必须是布尔值。',
+        'err.invalid_json': '导入文件不是有效的 JSON。',
+        'err.unsupported_format': '导入文件不是 dsh-variable 导出的配置文件。',
+        'err.unsupported_version': '不支持的配置文件版本。',
+        'err.import_too_large': '导入文件不能超过 {max} 个字符。',
       },
       en: {
         nav: 'Variables',
         title: 'Variables',
-        hint: 'Enabled variables are read before every model request and added to the system prompt; saving applies immediately with no restart.',
-        modeNote: 'Minimal and Chat modes do not inject variables; secret values are fetched only when their edit dialog opens and start masked as dots.',
+        hint: 'Enabled variables in the default group and the current session\'s workspace group are added to the system prompt before every request; saving applies immediately with no restart.',
+        modeNote: 'Minimal and Chat modes do not inject variables; secret values are fetched only when their edit dialog opens, and exported files contain secret plaintext.',
         loading: 'Loading variables…',
         loadFailed: 'Loading variables failed ({status}); check that the plugin is enabled and try again.',
-        empty: 'No variables yet. Click Add variable to create the first one.',
+        empty: 'This group has no variables yet. Click Add variable to create the first one.',
+        import: 'Import',
+        export: 'Export',
+        exporting: 'Exporting…',
+        importing: 'Importing…',
+        globalGroup: 'Global (default)',
+        workspaceGroup: 'Workspace group',
+        groupSelectLabel: 'Select group',
+        newWorkspaceGroup: 'New workspace group',
+        newGroupTitle: 'New workspace group',
+        newGroupHint: 'Choose an existing workspace; the group has the same name, and each workspace can have only one group.',
+        groupWorkspaceLabel: 'Workspace',
+        groupWorkspacePlaceholder: 'Choose a workspace',
+        noWorkspaces: 'No workspace is available for a new group.',
+        groupLimitReached: 'The group limit ({max}) has been reached.',
+        createGroup: 'Create group',
+        groupEnabled: 'Enable group',
+        groupEnabledFor: 'Enable group {name}',
+        groupDisabledNote: 'Group disabled: none of its variables are injected, while each variable keeps its own switch state.',
+        groupMissingNote: 'This workspace does not currently exist: its configuration is retained but will not take effect.',
+        groupUnavailableSuffix: ' (workspace missing)',
+        unnamedWorkspace: 'Unnamed workspace',
+        importConfirmTitle: 'Overwrite import',
+        importConfirmText: 'Import file "{name}" will overwrite the entire variable configuration: the default group, every workspace group, and all group and variable switches.',
+        importConfirmReplace: 'This is an overwrite import, not a merge: existing variables and groups are replaced completely and cannot be restored here.',
+        importConfirmUnsaved: 'Unsaved edits in this page will also be discarded.',
+        confirmImport: 'Overwrite import',
+        imported: 'Overwrite import completed. The new configuration was saved and applies immediately.',
+        importFailed: 'Import failed and its result could not be confirmed; the current configuration was not overwritten. Try again.',
+        importReadFailed: 'The selected file could not be read.',
+        importTooLarge: 'The selected file is too large to read.',
+        exportNeedsSave: 'Save or discard unsaved edits before exporting.',
+        exported: 'Exported to "{name}". The file contains secret plaintext; keep it safe.',
+        downloaded: 'This environment cannot choose a save location, so "{name}" was saved to the browser downloads folder. The file contains secret plaintext; keep it safe.',
+        exportFailed: 'Export failed; no file was written.',
+        changeGroupAdded: 'Add workspace group "{group}"',
+        changeGroupRemoved: 'Remove group "{group}"',
+        changeGroupEnabled: 'Toggle group "{group}" enabled state',
         add: 'Add variable',
         searchPlaceholder: 'Search name or description',
         searchLabel: 'Search variable name or description',
@@ -273,31 +387,45 @@ window.__ModuleLoader__.load({
         'err.invalid_entry': 'The variable entry is malformed.',
         'err.invalid_name': 'Invalid variable name: use letters, digits, underscore, dot or hyphen, and do not start with a digit or symbol.',
         'err.name_too_long': 'A variable name may hold at most {max} characters.',
-        'err.duplicate_name': 'Duplicate variable name: every name may appear only once.',
+        'err.duplicate_name': 'Duplicate variable name: every name may appear only once in a group.',
         'err.invalid_type': 'Unsupported variable type.',
         'err.empty_value': 'The variable value cannot be empty.',
         'err.invalid_number': 'The variable value is not a valid number.',
         'err.invalid_boolean': 'A boolean variable must be true or false.',
         'err.value_too_long': 'A variable value may hold at most {max} characters.',
         'err.description_too_long': 'A variable description may hold at most {max} characters.',
-        'err.too_many_variables': 'The list holds more than the {max} variables allowed.',
-        'err.stored_invalid': 'The stored variable configuration is not a valid JSON array; save it again.',
+        'err.too_many_variables': 'A group holds more than the {max} variables allowed.',
+        'err.stored_invalid': 'The stored variable configuration is not in a valid format; save it again.',
         'err.stored_too_long': 'The stored variable configuration is too long and was ignored.',
         'err.stored_unreadable': 'Reading the variable configuration failed.',
+        'err.invalid_group': 'The variable group is malformed.',
+        'err.missing_global': 'The default group is missing.',
+        'err.duplicate_group': 'Duplicate group: a workspace may have only one group, and there may be only one default group.',
+        'err.too_many_groups': 'There are more than the {max} groups allowed.',
+        'err.invalid_workspace_id': 'The workspace id is invalid.',
+        'err.group_name_too_long': 'A group name may hold at most {max} characters.',
+        'err.invalid_group_enabled': 'A group enable flag must be a boolean.',
+        'err.invalid_json': 'The import file is not valid JSON.',
+        'err.unsupported_format': 'The import file was not exported by dsh-variable.',
+        'err.unsupported_version': 'Unsupported configuration file version.',
+        'err.import_too_large': 'An import file may hold at most {max} characters.',
       },
     };
 
     /** Localize one Host issue by its code, falling back to the Host's own text. */
     function issueText(t, item) {
       const key = `err.${item?.code}`;
+      const maxima = {
+        name_too_long: DEFAULT_LIMITS.nameMaxLength,
+        value_too_long: DEFAULT_LIMITS.valueMaxLength,
+        description_too_long: DEFAULT_LIMITS.descriptionMaxLength,
+        too_many_variables: DEFAULT_LIMITS.maxVariables,
+        too_many_groups: DEFAULT_LIMITS.maxGroups,
+        group_name_too_long: DEFAULT_LIMITS.workspaceNameMaxLength,
+        import_too_large: DEFAULT_LIMITS.importMaxLength,
+      };
       const localized = t(key, {
-        max: item?.code === 'name_too_long'
-          ? DEFAULT_LIMITS.nameMaxLength
-          : item?.code === 'value_too_long'
-            ? DEFAULT_LIMITS.valueMaxLength
-            : item?.code === 'description_too_long'
-              ? DEFAULT_LIMITS.descriptionMaxLength
-              : DEFAULT_LIMITS.maxVariables,
+        max: maxima[item?.code] ?? DEFAULT_LIMITS.maxVariables,
       });
       return localized === key ? (item?.message ?? item?.code ?? '') : localized;
     }
@@ -325,6 +453,73 @@ window.__ModuleLoader__.load({
       }));
     }
 
+    function workspaceGroupId(workspaceId) {
+      return `ws:${workspaceId}`;
+    }
+
+    /** The group model: default plus workspace groups, with masked secret rows. */
+    function toGroups(rawGroups, fallbackVariables) {
+      const source = Array.isArray(rawGroups) && rawGroups.length > 0
+        ? rawGroups
+        : [{ id: 'global', kind: 'global', enabled: true, available: true, variables: fallbackVariables }];
+      const groups = source.map((item) => {
+        const kind = item?.kind === 'global' || item?.id === 'global' ? 'global' : 'workspace';
+        if (kind === 'global') {
+          return {
+            id: 'global', kind, name: '', enabled: item?.enabled !== false, available: true,
+            variables: toList(item?.variables),
+          };
+        }
+        const workspaceId = typeof item?.workspaceId === 'string'
+          ? item.workspaceId
+          : typeof item?.id === 'string' && item.id.startsWith('ws:') ? item.id.slice(3) : '';
+        return {
+          id: workspaceGroupId(workspaceId),
+          kind,
+          workspaceId,
+          name: typeof item?.name === 'string' ? item.name : '',
+          enabled: item?.enabled !== false,
+          available: item?.available !== false,
+          variables: toList(item?.variables),
+        };
+      });
+      if (!groups.some((group) => group.kind === 'global')) {
+        groups.unshift({ id: 'global', kind: 'global', name: '', enabled: true, available: true, variables: [] });
+      }
+      return groups;
+    }
+
+    function toWireGroups(groups) {
+      return groups.map((group) => (group.kind === 'global'
+        ? { id: 'global', kind: 'global', enabled: group.enabled, variables: toWire(group.variables) }
+        : {
+          id: group.id,
+          kind: 'workspace',
+          workspaceId: group.workspaceId,
+          name: group.name,
+          enabled: group.enabled,
+          variables: toWire(group.variables),
+        }));
+    }
+
+    /** Whether a re-read group configuration equals what was submitted. */
+    function sameGroups(serverGroups, submittedGroups) {
+      if (serverGroups.length !== submittedGroups.length) return false;
+      return serverGroups.every((group, index) => {
+        const other = submittedGroups[index];
+        if (group.kind !== other.kind || Boolean(group.enabled) !== Boolean(other.enabled)) return false;
+        if (group.kind === 'workspace') {
+          if (group.workspaceId !== other.workspaceId) return false;
+        }
+        return sameList(group.variables, other.variables);
+      });
+    }
+
+    function groupDisplayName(t, group) {
+      if (group.kind === 'global') return t('globalGroup');
+      return group.name.trim() === '' ? t('unnamedWorkspace') : group.name;
+    }
+
     /** Whether a re-read list equals what was submitted. */
     function sameList(serverList, submitted) {
       if (serverList.length !== submitted.length) return false;
@@ -350,34 +545,84 @@ window.__ModuleLoader__.load({
      * One entry per variable (added, removed, or the fields that changed). The
      * text never includes a value, so a secret stays masked in the summary.
      */
-    function describeChanges(savedList, currentList, t) {
+    function describeChanges(savedGroups, currentGroups, t) {
       const changes = [];
-      const currentByName = new Map(currentList.map((item) => [item.name, item]));
-      const savedNames = new Set(savedList.map((item) => item.name));
-      for (const base of savedList) {
-        const current = currentByName.get(base.name);
-        if (current === undefined) {
-          changes.push(t('changeRemoved', { name: base.name }));
+      const currentById = new Map(currentGroups.map((group) => [group.id, group]));
+      const savedIds = new Set(savedGroups.map((group) => group.id));
+      for (const baseGroup of savedGroups) {
+        const group = currentById.get(baseGroup.id);
+        const groupName = groupDisplayName(t, baseGroup);
+        if (group === undefined) {
+          changes.push(t('changeGroupRemoved', { group: groupName }));
           continue;
         }
-        const fields = [];
-        if (base.type !== current.type) fields.push(t('changeType'));
-        // A stored secret is masked in the saved list; any revealed edit that
-        // is committed back without changes is stored as still masked.
-        const valueChanged = base.masked === true ? current.masked !== true : base.value !== current.value;
-        if (valueChanged) fields.push(t('changeValue'));
-        if ((base.description ?? '') !== (current.description ?? '')) fields.push(t('changeDescription'));
-        if (Boolean(base.enabled) !== Boolean(current.enabled)) fields.push(t('changeEnabled'));
-        if (fields.length > 0) {
-          changes.push(t('changeModified', { name: base.name, fields: fields.join(t('fieldJoin')) }));
+        if (Boolean(baseGroup.enabled) !== Boolean(group.enabled)) {
+          changes.push(t('changeGroupEnabled', { group: groupName }));
+        }
+        const label = (name) => (baseGroup.kind === 'global' ? name : `${groupName} / ${name}`);
+        const currentByName = new Map(group.variables.map((item) => [item.name, item]));
+        const savedNames = new Set(baseGroup.variables.map((item) => item.name));
+        for (const base of baseGroup.variables) {
+          const current = currentByName.get(base.name);
+          if (current === undefined) {
+            changes.push(t('changeRemoved', { name: label(base.name) }));
+            continue;
+          }
+          const fields = [];
+          if (base.type !== current.type) fields.push(t('changeType'));
+          // A stored secret is masked in the saved list; any revealed edit that
+          // is committed back without changes is stored as still masked.
+          const valueChanged = base.masked === true ? current.masked !== true : base.value !== current.value;
+          if (valueChanged) fields.push(t('changeValue'));
+          if ((base.description ?? '') !== (current.description ?? '')) fields.push(t('changeDescription'));
+          if (Boolean(base.enabled) !== Boolean(current.enabled)) fields.push(t('changeEnabled'));
+          if (fields.length > 0) {
+            changes.push(t('changeModified', { name: label(base.name), fields: fields.join(t('fieldJoin')) }));
+          }
+        }
+        for (const item of group.variables) {
+          if (!savedNames.has(item.name)) {
+            changes.push(t('changeAdded', { name: label(item.name), type: t(`type.${item.type}`) }));
+          }
         }
       }
-      for (const item of currentList) {
-        if (!savedNames.has(item.name)) {
-          changes.push(t('changeAdded', { name: item.name, type: t(`type.${item.type}`) }));
-        }
+      for (const group of currentGroups) {
+        if (!savedIds.has(group.id)) changes.push(t('changeGroupAdded', { group: groupDisplayName(t, group) }));
       }
       return changes;
+    }
+
+    function pickerFunction(name) {
+      const scope = typeof window !== 'undefined' ? window : globalThis;
+      return typeof scope?.[name] === 'function' ? scope[name].bind(scope) : null;
+    }
+
+    function isAbort(error) {
+      return error?.name === 'AbortError';
+    }
+
+    function exportTimestamp(date = new Date()) {
+      const pad = (value) => String(value).padStart(2, '0');
+      return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}`
+        + `-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`;
+    }
+
+    /** Last-resort download when the browser cannot show a save-location picker. */
+    function downloadTextFile(text, name) {
+      if (typeof document === 'undefined' || typeof Blob === 'undefined'
+        || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
+        throw new Error('download unavailable');
+      }
+      const url = URL.createObjectURL(new Blob([text], { type: 'application/json;charset=utf-8' }));
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = name;
+      link.rel = 'noopener';
+      link.style.display = 'none';
+      document.body?.appendChild?.(link);
+      link.click();
+      link.remove?.();
+      setTimeout(() => { try { URL.revokeObjectURL(url); } catch { /* ignore */ } }, 0);
     }
 
     /**
@@ -433,8 +678,10 @@ window.__ModuleLoader__.load({
 
     function VariablesPage({ t }) {
       const [status, setStatus] = useState('loading');
-      const [list, setList] = useState([]);
-      const [baseline, setBaseline] = useState([]);
+      const [groups, setGroups] = useState([]);
+      const [baselineGroups, setBaselineGroups] = useState([]);
+      const [workspaces, setWorkspaces] = useState([]);
+      const [selectedGroupId, setSelectedGroupId] = useState('global');
       const [issues, setIssues] = useState([]);
       const [loadError, setLoadError] = useState(null);
       const [loadFailure, setLoadFailure] = useState(null);
@@ -444,8 +691,11 @@ window.__ModuleLoader__.load({
       const [saving, setSaving] = useState(false);
       const [notice, setNotice] = useState(null);
       const [rowErrors, setRowErrors] = useState({});
-      const [confirmRemove, setConfirmRemove] = useState(-1);
+      const [confirmRemove, setConfirmRemove] = useState(null);
       const [confirmDiscard, setConfirmDiscard] = useState(false);
+      const [groupDialog, setGroupDialog] = useState(null);
+      const [pendingImport, setPendingImport] = useState(null);
+      const [exporting, setExporting] = useState(false);
       const [search, setSearch] = useState('');
       const [page, setPage] = useState(1);
       const mounted = useRef(true);
@@ -454,7 +704,19 @@ window.__ModuleLoader__.load({
       const dialogRef = useRef(null);
       const confirmCancelRef = useRef(null);
       const discardCancelRef = useRef(null);
+      const groupCancelRef = useRef(null);
+      const importCancelRef = useRef(null);
+      const fileInputRef = useRef(null);
       const noticeRef = useRef(null);
+
+      const activeGroup = groups.find((group) => group.id === selectedGroupId)
+        ?? groups.find((group) => group.kind === 'global')
+        ?? groups[0];
+      const activeGroupId = activeGroup?.id ?? 'global';
+      const list = activeGroup?.variables ?? [];
+      const ungroupedWorkspaces = workspaces.filter((workspace) => !groups.some(
+        (group) => group.kind === 'workspace' && group.workspaceId === workspace.id,
+      ));
 
       useEffect(() => {
         mounted.current = true;
@@ -467,9 +729,16 @@ window.__ModuleLoader__.load({
 
       const applyServer = useCallback((data) => {
         if (!mounted.current) return;
-        const fresh = toList(data?.variables);
-        setList(fresh);
-        setBaseline(fresh);
+        const fresh = toGroups(data?.groups, data?.variables);
+        setGroups(fresh);
+        setBaselineGroups(fresh);
+        setSelectedGroupId((current) => (fresh.some((group) => group.id === current) ? current : 'global'));
+        setWorkspaces((Array.isArray(data?.workspaces) ? data.workspaces : [])
+          .filter((workspace) => typeof workspace?.id === 'string' && workspace.id !== '')
+          .map((workspace) => ({
+            id: workspace.id,
+            title: typeof workspace.title === 'string' ? workspace.title : '',
+          })));
         setIssues(Array.isArray(data?.issues) ? data.issues : []);
         setLoadError(data?.loadError ?? null);
         if (data?.limits !== null && typeof data?.limits === 'object') {
@@ -489,7 +758,7 @@ window.__ModuleLoader__.load({
           if (mounted.current) {
             // A fresh read replaces the local list, so nothing is left unsaved.
             setDirty(false);
-            setConfirmRemove(-1);
+            setConfirmRemove(null);
             setConfirmDiscard(false);
           }
         } catch (error) {
@@ -502,7 +771,7 @@ window.__ModuleLoader__.load({
       useEffect(() => { load(); }, [load]);
 
       // An opened form takes focus so it is never below the fold.
-      const draftKey = draft === null ? 'closed' : `${draft.mode}:${draft.index}`;
+      const draftKey = draft === null ? 'closed' : `${draft.mode}:${draft.index}:${draft.groupId}`;
       useEffect(() => {
         if (draft !== null) focus(nameRef);
       }, [draftKey]);
@@ -537,14 +806,14 @@ window.__ModuleLoader__.load({
       // The delete confirmation is its own dialog: Escape cancels it and the
       // cancel button takes focus when it opens.
       useEffect(() => {
-        if (confirmRemove < 0) return undefined;
+        if (confirmRemove === null) return undefined;
         focus(confirmCancelRef);
         if (typeof document === 'undefined') return undefined;
         const onKeyDown = (event) => {
           if (event.key === 'Escape') {
             event.preventDefault();
             event.stopPropagation();
-            setConfirmRemove(-1);
+            setConfirmRemove(null);
           }
         };
         document.addEventListener('keydown', onKeyDown, true);
@@ -568,11 +837,44 @@ window.__ModuleLoader__.load({
         return () => document.removeEventListener('keydown', onKeyDown, true);
       }, [confirmDiscard]);
 
+      // The new-group chooser and the overwrite-import confirmation are dialogs
+      // too: Escape cancels them and their cancel button takes focus.
+      useEffect(() => {
+        if (groupDialog === null) return undefined;
+        focus(groupCancelRef);
+        if (typeof document === 'undefined') return undefined;
+        const onKeyDown = (event) => {
+          if (event.key === 'Escape') {
+            event.preventDefault();
+            event.stopPropagation();
+            setGroupDialog(null);
+          }
+        };
+        document.addEventListener('keydown', onKeyDown, true);
+        return () => document.removeEventListener('keydown', onKeyDown, true);
+      }, [groupDialog]);
+
+      useEffect(() => {
+        if (pendingImport === null) return undefined;
+        focus(importCancelRef);
+        if (typeof document === 'undefined') return undefined;
+        const onKeyDown = (event) => {
+          if (event.key === 'Escape' && pendingImport.loading !== true) {
+            event.preventDefault();
+            event.stopPropagation();
+            setPendingImport(null);
+          }
+        };
+        document.addEventListener('keydown', onKeyDown, true);
+        return () => document.removeEventListener('keydown', onKeyDown, true);
+      }, [pendingImport]);
+
       const openAdd = () => {
         setNotice(null);
-        setConfirmRemove(-1);
+        setConfirmRemove(null);
         setDraft({
-          mode: 'add', index: -1, originalName: '', name: '', type: 'string', value: '', description: '',
+          mode: 'add', groupId: activeGroupId, index: -1, originalName: '', name: '', type: 'string',
+          value: '', description: '',
           enabled: true, keepValue: false, reveal: false, errors: {}, originalMasked: false, originalSecret: null,
         });
       };
@@ -580,9 +882,9 @@ window.__ModuleLoader__.load({
       const openEdit = (index) => {
         const item = list[index];
         setNotice(null);
-        setConfirmRemove(-1);
+        setConfirmRemove(null);
         const draftBase = {
-          mode: 'edit', index, originalName: item.name, name: item.name, type: item.type,
+          mode: 'edit', groupId: activeGroupId, index, originalName: item.name, name: item.name, type: item.type,
           value: item.masked ? '' : item.value,
           description: item.description, enabled: item.enabled,
           keepValue: item.masked, reveal: false, errors: {},
@@ -594,8 +896,9 @@ window.__ModuleLoader__.load({
         // The list never carries a secret. Ask for this one value only when the
         // user opens it for editing, so the field shows dots and can be revealed.
         const stillEditing = (current) => current !== null && current.mode === 'edit'
-          && current.index === index && current.originalName === item.name;
-        fetch(`${API}?reveal=${encodeURIComponent(item.name)}`, { credentials: 'same-origin', cache: 'no-store' })
+          && current.groupId === activeGroupId && current.index === index && current.originalName === item.name;
+        const revealQuery = `?reveal=${encodeURIComponent(item.name)}&group=${encodeURIComponent(activeGroupId)}`;
+        fetch(`${API}${revealQuery}`, { credentials: 'same-origin', cache: 'no-store' })
           .then(async (response) => {
             if (!response.ok) throw new Error(`HTTP ${response.status}`);
             const data = await response.json();
@@ -639,9 +942,15 @@ window.__ModuleLoader__.load({
           enabled: draft.enabled,
           masked: keepsSecret,
         };
-        setList(draft.mode === 'add'
-          ? [...list, entry]
-          : list.map((item, index) => (index === draft.index ? entry : item)));
+        setGroups((currentGroups) => currentGroups.map((group) => {
+          if (group.id !== draft.groupId) return group;
+          return {
+            ...group,
+            variables: draft.mode === 'add'
+              ? [...group.variables, entry]
+              : group.variables.map((item, index) => (index === draft.index ? entry : item)),
+          };
+        }));
         setDirty(true);
         setNotice(null);
         setRowErrors({});
@@ -652,25 +961,44 @@ window.__ModuleLoader__.load({
       /** Open the delete confirmation dialog for one variable. */
       const askRemove = (index) => {
         setNotice(null);
-        setConfirmRemove(index);
+        setConfirmRemove({ groupId: activeGroupId, index });
       };
 
       /** Delete the confirmed variable from the local list (pending Save). */
-      const confirmRemoveAt = (index) => {
-        setList(list.filter((_, position) => position !== index));
+      const confirmRemoveAt = (target) => {
+        setGroups((currentGroups) => currentGroups.map((group) => (group.id === target.groupId
+          ? { ...group, variables: group.variables.filter((_, position) => position !== target.index) }
+          : group)));
         setDirty(true);
         setNotice(null);
         setRowErrors({});
-        setConfirmRemove(-1);
+        setConfirmRemove(null);
         setConfirmDiscard(false);
         focus(addRef);
       };
 
       const toggleRow = (index) => {
-        setList(list.map((item, position) => (position === index ? { ...item, enabled: !item.enabled } : item)));
+        setGroups((currentGroups) => currentGroups.map((group) => (group.id === activeGroupId
+          ? {
+            ...group,
+            variables: group.variables.map((item, position) => (
+              position === index ? { ...item, enabled: !item.enabled } : item)),
+          }
+          : group)));
         setDirty(true);
         setNotice(null);
-        setConfirmRemove(-1);
+        setConfirmRemove(null);
+        setConfirmDiscard(false);
+      };
+
+      /** Toggle a whole group. Variable switches stay untouched. */
+      const toggleGroup = (groupId) => {
+        setGroups((currentGroups) => currentGroups.map((group) => (group.id === groupId
+          ? { ...group, enabled: !group.enabled }
+          : group)));
+        setDirty(true);
+        setNotice(null);
+        setConfirmRemove(null);
         setConfirmDiscard(false);
       };
 
@@ -678,15 +1006,15 @@ window.__ModuleLoader__.load({
         setSaving(true);
         setNotice(null);
         setRowErrors({});
-        setConfirmRemove(-1);
+        setConfirmRemove(null);
         setConfirmDiscard(false);
-        const submitted = toWire(list);
+        const submitted = toWireGroups(groups);
         try {
           const response = await fetch(API, {
             method: 'POST',
             credentials: 'same-origin',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ variables: submitted }),
+            body: JSON.stringify({ groups: submitted }),
           });
           const data = await response.json().catch(() => null);
           if (data?.ok === true) {
@@ -698,7 +1026,12 @@ window.__ModuleLoader__.load({
             const errors = Array.isArray(data?.errors) ? data.errors : [];
             const map = {};
             for (const item of errors) {
-              if (typeof item?.index === 'number' && item.index >= 0) map[item.index] = issueText(t, item);
+              if (typeof item?.index === 'number' && item.index >= 0) {
+                const groupId = typeof item.groupId === 'string' && item.groupId !== ''
+                  ? item.groupId
+                  : activeGroupId;
+                map[`${groupId}:${item.index}`] = issueText(t, item);
+              }
             }
             setRowErrors(map);
             setNotice({
@@ -714,7 +1047,7 @@ window.__ModuleLoader__.load({
           try {
             const fresh = await fetch(API, { credentials: 'same-origin', cache: 'no-store' });
             const data = await fresh.json();
-            if (sameList(toList(data?.variables), submitted)) {
+            if (sameGroups(toGroups(data?.groups, data?.variables), submitted)) {
               applyServer(data);
               setDirty(false);
               setNotice({ kind: 'ok', text: t('saved') });
@@ -752,7 +1085,186 @@ window.__ModuleLoader__.load({
         load();
       };
 
-      const locked = saving || draft !== null || confirmRemove >= 0 || confirmDiscard || status !== 'ready';
+      const selectGroup = (groupId) => {
+        setSelectedGroupId(groupId);
+        setSearch('');
+        setPage(1);
+        setRowErrors({});
+        setNotice(null);
+        setConfirmRemove(null);
+      };
+
+      const openNewGroup = () => {
+        setNotice(null);
+        setConfirmRemove(null);
+        setGroupDialog({ workspaceId: ungroupedWorkspaces[0]?.id ?? '' });
+      };
+
+      const confirmNewGroup = () => {
+        if (groupDialog === null) return;
+        const workspace = workspaces.find((candidate) => candidate.id === groupDialog.workspaceId);
+        if (workspace === undefined
+          || groups.some((group) => group.kind === 'workspace' && group.workspaceId === workspace.id)
+          || groups.length >= limits.maxGroups) return;
+        const id = workspaceGroupId(workspace.id);
+        setGroups((current) => [...current, {
+          id,
+          kind: 'workspace',
+          workspaceId: workspace.id,
+          name: workspace.title,
+          enabled: true,
+          available: true,
+          variables: [],
+        }]);
+        setSelectedGroupId(id);
+        setSearch('');
+        setPage(1);
+        setRowErrors({});
+        setGroupDialog(null);
+        setDirty(true);
+        setNotice(null);
+        setConfirmDiscard(false);
+      };
+
+      const readImportFile = async (file) => {
+        if (file === null || file === undefined) return;
+        try {
+          if (typeof file.size === 'number' && file.size > limits.importMaxLength * 4) {
+            setNotice({ kind: 'error', text: t('err.import_too_large', { max: limits.importMaxLength }) });
+            return;
+          }
+          const text = await file.text();
+          if (typeof text !== 'string') throw new Error('unreadable file');
+          if (text.length > limits.importMaxLength) {
+            setNotice({ kind: 'error', text: t('err.import_too_large', { max: limits.importMaxLength }) });
+            return;
+          }
+          const name = typeof file.name === 'string' && file.name !== '' ? file.name : 'variables.json';
+          setPendingImport({ name, text, loading: false, error: null });
+        } catch {
+          if (mounted.current) setNotice({ kind: 'error', text: t('importReadFailed') });
+        }
+      };
+
+      const openImport = async () => {
+        setNotice(null);
+        const picker = pickerFunction('showOpenFilePicker');
+        if (picker === null) {
+          try { fileInputRef.current?.click?.(); } catch { /* picker unavailable */ }
+          return;
+        }
+        try {
+          const handles = await picker({
+            multiple: false,
+            types: [{ description: 'JSON', accept: { 'application/json': ['.json'] } }],
+          });
+          const handle = Array.isArray(handles) ? handles[0] : handles;
+          if (handle === null || handle === undefined || typeof handle.getFile !== 'function') return;
+          await readImportFile(await handle.getFile());
+        } catch (error) {
+          if (isAbort(error)) return;
+          if (mounted.current) setNotice({ kind: 'error', text: t('importReadFailed') });
+        }
+      };
+
+      const onFileInput = (event) => {
+        const file = event?.target?.files?.[0];
+        try { if (event?.target) event.target.value = ''; } catch { /* resetting is optional */ }
+        if (file !== undefined) readImportFile(file);
+      };
+
+      const confirmImport = async () => {
+        if (pendingImport === null || pendingImport.loading === true) return;
+        const content = pendingImport.text;
+        setPendingImport({ ...pendingImport, loading: true, error: null });
+        try {
+          const response = await fetch(IMPORT_API, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ content }),
+          });
+          const data = await response.json().catch(() => null);
+          if (data?.ok === true) {
+            applyServer(data);
+            setDirty(false);
+            setConfirmRemove(null);
+            setConfirmDiscard(false);
+            setGroupDialog(null);
+            setPendingImport(null);
+            setNotice({ kind: 'ok', text: t('imported') });
+            focus(noticeRef);
+          } else {
+            const errors = Array.isArray(data?.errors) ? data.errors : [];
+            const message = errors.length > 0
+              ? issueText(t, errors[0])
+              : data?.message ?? t('importFailed');
+            if (mounted.current) {
+              setPendingImport((current) => (current === null ? null : { ...current, loading: false, error: message }));
+            }
+          }
+        } catch {
+          if (mounted.current) {
+            setPendingImport((current) => (current === null
+              ? null
+              : { ...current, loading: false, error: t('importFailed') }));
+          }
+        }
+      };
+
+      const exportNow = async () => {
+        if (dirty) {
+          setNotice({ kind: 'error', text: t('exportNeedsSave') });
+          return;
+        }
+        setNotice(null);
+        setExporting(true);
+        const suggestedName = `dsh-variable-${exportTimestamp()}.json`;
+        let hostFailure = null;
+        try {
+          let handle = null;
+          const picker = pickerFunction('showSaveFilePicker');
+          if (picker !== null) {
+            try {
+              handle = await picker({
+                suggestedName,
+                types: [{ description: 'JSON', accept: { 'application/json': ['.json'] } }],
+              });
+            } catch (error) {
+              if (isAbort(error)) return;
+              throw error;
+            }
+          }
+          const response = await fetch(EXPORT_API, { credentials: 'same-origin', cache: 'no-store' });
+          const text = await response.text();
+          if (!response.ok) {
+            try {
+              const data = JSON.parse(text);
+              hostFailure = typeof data?.message === 'string' ? data.message : null;
+            } catch { /* keep the generic message */ }
+            throw new Error(hostFailure ?? 'export failed');
+          }
+          if (handle !== null) {
+            const writable = await handle.createWritable();
+            await writable.write(text);
+            await writable.close();
+            const name = typeof handle.name === 'string' && handle.name !== '' ? handle.name : suggestedName;
+            setNotice({ kind: 'ok', text: t('exported', { name }) });
+          } else {
+            downloadTextFile(text, suggestedName);
+            setNotice({ kind: 'ok', text: t('downloaded', { name: suggestedName }) });
+          }
+          focus(noticeRef);
+        } catch (error) {
+          if (isAbort(error)) return;
+          if (mounted.current) setNotice({ kind: 'error', text: hostFailure ?? t('exportFailed') });
+        } finally {
+          if (mounted.current) setExporting(false);
+        }
+      };
+
+      const locked = saving || exporting || draft !== null || confirmRemove !== null
+        || confirmDiscard || groupDialog !== null || pendingImport !== null || status !== 'ready';
 
       const rowView = (item, index) => {
         return h('li', {
@@ -782,7 +1294,8 @@ window.__ModuleLoader__.load({
           }, t('edit')),
           h('button', {
             type: 'button', className: 'dshv-btn dshv-btn-compact', 'data-variant': 'danger',
-            'data-testid': confirmRemove === index ? `confirm-remove-${index}` : `remove-${index}`,
+            'data-testid': confirmRemove !== null && confirmRemove.groupId === activeGroupId
+              && confirmRemove.index === index ? `confirm-remove-${index}` : `remove-${index}`,
             'aria-label': t('removeFor', { name: item.name }),
             disabled: locked,
             onClick: () => askRemove(index),
@@ -793,9 +1306,11 @@ window.__ModuleLoader__.load({
             'data-testid': `desc-${index}`,
             title: item.description === '' ? undefined : item.description,
           }, item.description === '' ? '—' : item.description)),
-        rowErrors[index] === undefined
+        rowErrors[`${activeGroupId}:${index}`] === undefined
           ? null
-          : h('div', { className: 'dshv-error dshv-row-error', role: 'alert', 'data-testid': `row-error-${index}` }, rowErrors[index]));
+          : h('div', {
+            className: 'dshv-error dshv-row-error', role: 'alert', 'data-testid': `row-error-${index}`,
+          }, rowErrors[`${activeGroupId}:${index}`]));
       };
 
       const FORM_FIELDS = ['name', 'type', 'value', 'description'];
@@ -936,11 +1451,13 @@ window.__ModuleLoader__.load({
       };
 
       const confirmView = () => {
-        if (confirmRemove < 0 || confirmRemove >= list.length) return null;
-        const target = list[confirmRemove];
+        if (confirmRemove === null) return null;
+        const targetGroup = groups.find((group) => group.id === confirmRemove.groupId);
+        const target = targetGroup?.variables[confirmRemove.index];
+        if (target === undefined) return null;
         return h('div', {
           className: 'dshv-mask', role: 'presentation', 'data-testid': 'confirm-mask',
-          onMouseDown: (event) => { if (event.target === event.currentTarget) setConfirmRemove(-1); },
+          onMouseDown: (event) => { if (event.target === event.currentTarget) setConfirmRemove(null); },
         },
         h('div', {
           className: 'dshv-dialog', role: 'dialog', 'aria-modal': 'true',
@@ -951,17 +1468,17 @@ window.__ModuleLoader__.load({
         h('div', { className: 'dshv-dialog-actions' },
           h('button', {
             type: 'button', className: 'dshv-btn dshv-btn-compact', 'data-testid': 'cancel-remove',
-            ref: confirmCancelRef, onClick: () => setConfirmRemove(-1),
+            ref: confirmCancelRef, onClick: () => setConfirmRemove(null),
           }, t('removeCancel')),
           h('button', {
             type: 'button', className: 'dshv-btn dshv-btn-compact', 'data-variant': 'danger',
-            'data-testid': `confirm-remove-${confirmRemove}`, onClick: () => confirmRemoveAt(confirmRemove),
+            'data-testid': `confirm-remove-${confirmRemove.index}`, onClick: () => confirmRemoveAt(confirmRemove),
         }, t('confirmRemove')))));
       };
 
       const discardView = () => {
         if (!confirmDiscard) return null;
-        const changes = describeChanges(baseline, list, t);
+        const changes = describeChanges(baselineGroups, groups, t);
         const shown = changes.slice(0, 5);
         const remaining = changes.length - shown.length;
         return h('div', {
@@ -990,6 +1507,93 @@ window.__ModuleLoader__.load({
             type: 'button', className: 'dshv-btn dshv-btn-compact', 'data-variant': 'danger',
             'data-testid': 'confirm-discard', onClick: confirmDiscardNow,
           }, t('confirmDiscard')))));
+      };
+
+      const groupDialogView = () => {
+        if (groupDialog === null) return null;
+        const atLimit = groups.length >= limits.maxGroups;
+        const alreadyGrouped = groups.some((group) => group.kind === 'workspace'
+          && group.workspaceId === groupDialog.workspaceId);
+        const selected = workspaces.find((workspace) => workspace.id === groupDialog.workspaceId);
+        const canCreate = !atLimit && !alreadyGrouped && selected !== undefined;
+        return h('div', {
+          className: 'dshv-mask', role: 'presentation', 'data-testid': 'group-mask',
+          onMouseDown: (event) => { if (event.target === event.currentTarget) setGroupDialog(null); },
+        },
+        h('div', {
+          className: 'dshv-dialog', role: 'dialog', 'aria-modal': 'true',
+          'aria-label': t('newGroupTitle'), 'data-testid': 'group-dialog',
+        },
+        h('div', { className: 'dshv-dialog-head' },
+          h('h3', { className: 'dshv-title' }, t('newGroupTitle')),
+          h('button', {
+            type: 'button', className: 'dshv-btn dshv-dialog-close', 'data-testid': 'group-dialog-close',
+            'aria-label': t('closeDialog'), onClick: () => setGroupDialog(null),
+          }, '×')),
+        h('p', { className: 'dshv-hint' }, t('newGroupHint')),
+        atLimit
+          ? h('div', { className: 'dshv-banner', 'data-kind': 'warn', 'data-testid': 'group-limit' },
+            t('groupLimitReached', { max: limits.maxGroups }))
+          : ungroupedWorkspaces.length === 0
+            ? h('div', { className: 'dshv-empty', 'data-testid': 'group-empty' }, t('noWorkspaces'))
+            : h('div', { className: 'dshv-form-grid' },
+              h('span', { className: 'dshv-form-label' }, t('groupWorkspaceLabel')),
+              h('div', { className: 'dshv-form-row' },
+                h('select', {
+                  className: 'dshv-select', 'data-testid': 'group-workspace-select',
+                  value: groupDialog.workspaceId, 'aria-label': t('groupWorkspaceLabel'),
+                  onChange: (event) => setGroupDialog({ workspaceId: event.target.value }),
+                }, ungroupedWorkspaces.map((workspace) => h('option', { key: workspace.id, value: workspace.id },
+                  workspace.title.trim() === '' ? t('unnamedWorkspace') : workspace.title))))),
+        h('div', { className: 'dshv-dialog-actions' },
+          h('button', {
+            type: 'button', className: 'dshv-btn dshv-btn-compact', 'data-testid': 'cancel-group',
+            ref: groupCancelRef, onClick: () => setGroupDialog(null),
+          }, t('cancel')),
+          h('button', {
+            type: 'button', className: 'dshv-btn dshv-btn-compact', 'data-variant': 'primary',
+            'data-testid': 'confirm-group', disabled: !canCreate, onClick: confirmNewGroup,
+          }, t('createGroup')))));
+      };
+
+      const importConfirmView = () => {
+        if (pendingImport === null) return null;
+        const loading = pendingImport.loading === true;
+        return h('div', {
+          className: 'dshv-mask', role: 'presentation', 'data-testid': 'import-confirm-mask',
+          onMouseDown: (event) => {
+            if (event.target === event.currentTarget && !loading) setPendingImport(null);
+          },
+        },
+        h('div', {
+          className: 'dshv-dialog', role: 'dialog', 'aria-modal': 'true',
+          'aria-label': t('importConfirmTitle'), 'data-testid': 'import-confirm',
+        },
+        h('div', { className: 'dshv-dialog-head' },
+          h('h3', { className: 'dshv-title' }, t('importConfirmTitle')),
+          h('button', {
+            type: 'button', className: 'dshv-btn dshv-dialog-close', 'data-testid': 'import-close',
+            'aria-label': t('closeDialog'), disabled: loading,
+            onClick: () => { if (!loading) setPendingImport(null); },
+          }, '×')),
+        h('p', { className: 'dshv-hint', 'data-testid': 'import-confirm-text' },
+          t('importConfirmText', { name: pendingImport.name })),
+        h('p', { className: 'dshv-hint' }, t('importConfirmReplace')),
+        h('p', { className: 'dshv-hint' }, t('importConfirmUnsaved')),
+        pendingImport.error === null || pendingImport.error === undefined
+          ? null
+          : h('div', {
+            className: 'dshv-banner', 'data-kind': 'error', role: 'alert', 'data-testid': 'import-error',
+          }, pendingImport.error),
+        h('div', { className: 'dshv-dialog-actions' },
+          h('button', {
+            type: 'button', className: 'dshv-btn dshv-btn-compact', 'data-testid': 'cancel-import',
+            ref: importCancelRef, disabled: loading, onClick: () => setPendingImport(null),
+          }, t('cancel')),
+          h('button', {
+            type: 'button', className: 'dshv-btn dshv-btn-compact', 'data-variant': 'danger',
+            'data-testid': 'confirm-import', disabled: loading, onClick: confirmImport,
+          }, loading ? t('importing') : t('confirmImport')))));
       };
 
       const banners = [];
@@ -1059,13 +1663,75 @@ window.__ModuleLoader__.load({
       const body = h('div', { className: 'dshv-list-scroll', 'data-testid': 'list-scroll' }, listNode);
 
       const resetLabel = status === 'error' ? t('retry') : t('discard');
+      const activeGroupName = activeGroup === undefined ? '' : groupDisplayName(t, activeGroup);
+      const groupBarNode = status === 'ready' && activeGroup !== undefined
+        ? h('div', { className: 'dshv-group-bar', 'data-testid': 'group-bar' },
+          h('span', { className: 'dshv-group-label' }, t('groupSelectLabel')),
+          h('select', {
+            className: 'dshv-select dshv-group-select', 'data-testid': 'group-select',
+            value: activeGroupId, 'aria-label': t('groupSelectLabel'), disabled: locked,
+            onChange: (event) => selectGroup(event.target.value),
+          }, groups.map((group) => {
+            const name = groupDisplayName(t, group);
+            const suffix = group.kind === 'workspace' && !group.available ? t('groupUnavailableSuffix') : '';
+            return h('option', { key: group.id, value: group.id }, `${name}${suffix}`);
+          })),
+          h('button', {
+            type: 'button', className: 'dshv-btn dshv-btn-compact', 'data-testid': 'new-group',
+            disabled: locked || groups.length >= limits.maxGroups, onClick: openNewGroup,
+          }, t('newWorkspaceGroup')))
+        : null;
+      const groupPanelNode = status === 'ready' && activeGroup !== undefined
+        ? h('div', {
+          className: 'dshv-group-panel', 'data-testid': 'group-panel',
+          'data-group-id': activeGroup.id, 'data-enabled': activeGroup.enabled ? 'true' : 'false',
+        },
+        h('div', { className: 'dshv-group-main' },
+          h('div', { className: 'dshv-group-title-row' },
+            h('span', { className: 'dshv-group-title', 'data-testid': 'group-name' }, activeGroupName),
+            activeGroup.kind === 'workspace'
+              ? h('span', { className: 'dshv-group-tag' }, t('workspaceGroup'))
+              : null),
+          activeGroup.available === false
+            ? h('div', {
+              className: 'dshv-group-note', 'data-kind': 'warn', 'data-testid': 'group-missing-note',
+            }, t('groupMissingNote'))
+            : null,
+          activeGroup.enabled
+            ? null
+            : h('div', {
+              className: 'dshv-group-note', 'data-kind': 'warn', 'data-testid': 'group-disabled-note',
+            }, t('groupDisabledNote'))),
+        h('div', { className: 'dshv-group-switch-wrap' },
+          h('span', null, t('groupEnabled')),
+          h('button', {
+            type: 'button', className: 'dshv-switch', role: 'switch',
+            'aria-checked': activeGroup.enabled ? 'true' : 'false',
+            'aria-label': t('groupEnabledFor', { name: activeGroupName }),
+            title: t('groupEnabled'), 'data-testid': 'group-toggle',
+            disabled: locked, onClick: () => toggleGroup(activeGroup.id),
+          }, h('span', { className: 'dshv-switch-thumb' }))))
+        : null;
 
       return h('div', { className: 'dshv-root', 'data-testid': 'root' },
         h('style', null, CSS),
-        h('h2', { className: 'dshv-title' }, t('title')),
+        h('div', { className: 'dshv-heading' },
+          h('h2', { className: 'dshv-title' }, t('title')),
+          h('div', { className: 'dshv-heading-actions' },
+            h('button', {
+              type: 'button', className: 'dshv-btn dshv-btn-compact', 'data-testid': 'import',
+              disabled: locked, onClick: openImport,
+            }, t('import')),
+            h('button', {
+              type: 'button', className: 'dshv-btn dshv-btn-compact', 'data-testid': 'export',
+              disabled: locked || dirty, title: dirty ? t('exportNeedsSave') : undefined,
+              onClick: exportNow,
+            }, exporting ? t('exporting') : t('export')))),
         h('p', { className: 'dshv-hint' }, t('hint')),
         h('p', { className: 'dshv-hint', 'data-testid': 'mode-note' }, t('modeNote')),
         banners,
+        groupBarNode,
+        groupPanelNode,
         status === 'ready' && list.length > 0
           ? h('div', { className: 'dshv-search-bar' },
             h('input', {
@@ -1091,11 +1757,13 @@ window.__ModuleLoader__.load({
           }, t('add')),
           h('button', {
             type: 'button', className: 'dshv-btn', 'data-variant': 'primary', 'data-testid': 'save',
-            onClick: save, disabled: !dirty || saving || status !== 'ready' || draft !== null,
+            onClick: save, disabled: !dirty || saving || exporting || status !== 'ready'
+              || draft !== null || pendingImport !== null,
           }, saving ? t('saving') : t('save')),
           h('button', {
             type: 'button', className: 'dshv-btn', 'data-testid': 'reset', onClick: discard,
-            disabled: saving || status === 'loading' || (status !== 'error' && !dirty),
+            disabled: saving || exporting || pendingImport !== null || status === 'loading'
+              || (status !== 'error' && !dirty),
           }, resetLabel),
           dirty ? h('span', { className: 'dshv-dirty', 'data-testid': 'unsaved' }, t('unsaved')) : null,
           status === 'ready'
@@ -1108,8 +1776,15 @@ window.__ModuleLoader__.load({
         draftView(),
         confirmView(),
         discardView(),
+        groupDialogView(),
+        importConfirmView(),
         body,
-        pagerNode);
+        pagerNode,
+        h('input', {
+          type: 'file', accept: '.json,application/json', ref: fileInputRef,
+          'data-testid': 'import-file', style: { display: 'none' }, tabIndex: -1,
+          onChange: onFileInput,
+        }));
     }
 
     return {

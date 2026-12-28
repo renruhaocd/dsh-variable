@@ -4,13 +4,22 @@ import test from 'node:test';
 import {
   LIMITS,
   VARIABLE_TYPES,
+  buildExportDocument,
+  emptyGlobalGroup,
+  filterIssuesForWorkspace,
   maskForClient,
+  parseImportDocument,
+  parseStoredConfig,
   parseStoredVariables,
   renderLoadFailure,
   renderPromptSection,
+  selectInjectedEntries,
+  serializeConfig,
   serializeVariables,
   validateEntry,
+  validateGroups,
   validateList,
+  workspaceGroupId,
 } from '../core.js';
 
 const SECRET = 'sk-do-not-leak-9f3a';
@@ -237,4 +246,263 @@ test('secrets are masked before they reach the browser', () => {
 
 test('the supported types are the documented four', () => {
   assert.deepEqual([...VARIABLE_TYPES], ['string', 'number', 'boolean', 'secret']);
+});
+
+const groupConfig = () => validateGroups([
+  {
+    id: 'global',
+    kind: 'global',
+    enabled: true,
+    variables: [
+      { name: 'region', type: 'string', value: 'global', description: '', enabled: true },
+      { name: 'shared', type: 'string', value: 'from global', description: '', enabled: true },
+    ],
+  },
+  {
+    id: 'ws:alpha',
+    kind: 'workspace',
+    workspaceId: 'alpha',
+    name: 'Alpha Project',
+    enabled: true,
+    variables: [
+      { name: 'token', type: 'secret', value: SECRET, description: '', enabled: true },
+      { name: 'shared', type: 'string', value: 'from alpha', description: '', enabled: true },
+    ],
+  },
+  {
+    id: 'ws:beta',
+    kind: 'workspace',
+    workspaceId: 'beta',
+    name: 'Beta Project',
+    enabled: false,
+    variables: [{ name: 'beta_only', type: 'number', value: '7', description: '', enabled: true }],
+  },
+]).groups;
+
+test('version 2 groups and their switches survive a serialize and parse round trip', () => {
+  const groups = groupConfig();
+  const saved = JSON.parse(serializeConfig(groups));
+  assert.equal(saved.version, 2);
+  assert.equal(saved.global.enabled, true);
+  assert.equal(saved.workspaces.length, 2);
+  assert.equal(saved.workspaces[0].workspaceId, 'alpha');
+  assert.equal(saved.workspaces[0].name, 'Alpha Project');
+  assert.equal(saved.workspaces[1].enabled, false);
+  assert.equal(saved.workspaces[0].variables[0].value, SECRET);
+
+  const loaded = parseStoredConfig(serializeConfig(groups));
+  assert.equal(loaded.loadError, null);
+  assert.deepEqual(loaded.issues, []);
+  assert.deepEqual(loaded.groups, groups);
+});
+
+test('a legacy flat array loads into the default group without loss', () => {
+  const legacy = JSON.stringify([
+    { name: 'kept', type: 'string', value: 'v', description: '', enabled: true },
+    { name: 'off', type: 'boolean', value: 'false', description: '', enabled: false },
+  ]);
+  const loaded = parseStoredConfig(legacy);
+  assert.equal(loaded.loadError, null);
+  assert.equal(loaded.groups.length, 1);
+  assert.deepEqual(loaded.groups[0], {
+    id: 'global',
+    kind: 'global',
+    enabled: true,
+    variables: [
+      { name: 'kept', type: 'string', value: 'v', description: '', enabled: true },
+      { name: 'off', type: 'boolean', value: 'false', description: '', enabled: false },
+    ],
+  });
+  assert.deepEqual(parseStoredConfig(undefined).groups, [emptyGlobalGroup()]);
+});
+
+test('group validation requires one default, one group per workspace and unique names inside a group', () => {
+  const missingGlobal = validateGroups([{ kind: 'workspace', workspaceId: 'a', name: 'A', variables: [] }]);
+  assert.equal(missingGlobal.ok, false);
+  assert.ok(missingGlobal.errors.some((item) => item.code === 'missing_global'));
+
+  const duplicateGlobal = validateGroups([
+    { kind: 'global', variables: [] },
+    { kind: 'global', variables: [] },
+  ]);
+  assert.equal(duplicateGlobal.ok, false);
+  assert.ok(duplicateGlobal.errors.some((item) => item.code === 'duplicate_group' && item.groupId === 'global'));
+
+  const duplicateWorkspace = validateGroups([
+    { kind: 'global', variables: [] },
+    { kind: 'workspace', workspaceId: 'a', name: 'One', variables: [] },
+    { kind: 'workspace', workspaceId: 'a', name: 'Two', variables: [] },
+  ]);
+  assert.equal(duplicateWorkspace.ok, false);
+  assert.ok(duplicateWorkspace.errors.some((item) => item.code === 'duplicate_group' && item.groupId === 'ws:a'));
+
+  const sharedAcrossScopes = validateGroups([
+    { kind: 'global', variables: [{ name: 'shared', type: 'string', value: 'global' }] },
+    { kind: 'workspace', workspaceId: 'a', name: 'A', variables: [{ name: 'shared', type: 'string', value: 'a' }] },
+    { kind: 'workspace', workspaceId: 'b', name: 'B', variables: [{ name: 'shared', type: 'string', value: 'b' }] },
+  ]);
+  assert.equal(sharedAcrossScopes.ok, true);
+  assert.equal(sharedAcrossScopes.groups[1].variables[0].value, 'a');
+  assert.equal(sharedAcrossScopes.groups[2].variables[0].value, 'b');
+
+  const duplicateInGroup = validateGroups([
+    { kind: 'global', variables: [] },
+    {
+      kind: 'workspace', workspaceId: 'a', name: 'A',
+      variables: [
+        { name: 'dup', type: 'string', value: 'one' },
+        { name: 'dup', type: 'string', value: 'two' },
+      ],
+    },
+  ]);
+  assert.equal(duplicateInGroup.ok, false);
+  assert.equal(duplicateInGroup.errors[0].code, 'duplicate_name');
+  assert.equal(duplicateInGroup.errors[0].groupId, 'ws:a');
+  assert.equal(duplicateInGroup.errors[0].index, 1);
+
+  const badSwitch = validateGroups([
+    { kind: 'global', enabled: 'yes', variables: [] },
+    { kind: 'workspace', workspaceId: 'a', name: 'A', enabled: 1, variables: [] },
+  ]);
+  assert.equal(badSwitch.ok, false);
+  assert.equal(badSwitch.errors.filter((item) => item.code === 'invalid_group_enabled').length, 2);
+});
+
+test('a kept secret is reused only from the same group', () => {
+  const previous = [
+    {
+      id: 'global', kind: 'global', enabled: true,
+      variables: [{ name: 'token', type: 'secret', value: 'global-secret', description: '', enabled: true }],
+    },
+    ...groupConfig().slice(1),
+  ];
+  const submitted = [
+    {
+      id: 'global', kind: 'global', enabled: true,
+      variables: [{ name: 'token', type: 'secret', value: null, description: '', enabled: true }],
+    },
+    {
+      id: 'ws:alpha', kind: 'workspace', workspaceId: 'alpha', name: 'Alpha Project', enabled: true,
+      variables: [{ name: 'token', type: 'secret', value: null, description: '', enabled: true }],
+    },
+    {
+      id: 'ws:gamma', kind: 'workspace', workspaceId: 'gamma', name: 'Gamma', enabled: true,
+      variables: [{ name: 'token', type: 'secret', value: null, description: '', enabled: true }],
+    },
+  ];
+  const result = validateGroups(submitted, { previous });
+  assert.equal(result.ok, false);
+  assert.equal(result.errors[0].code, 'empty_value');
+  assert.equal(result.errors[0].groupId, 'ws:gamma');
+
+  const sameGroup = validateGroups(submitted.slice(0, 2), { previous });
+  assert.equal(sameGroup.ok, true);
+  assert.equal(sameGroup.groups[0].variables[0].value, 'global-secret');
+  assert.equal(sameGroup.groups[1].variables[0].value, SECRET);
+});
+
+test('injection selects the default group plus exactly the session workspace group', () => {
+  const groups = groupConfig();
+  const alpha = selectInjectedEntries(groups, 'alpha');
+  assert.deepEqual(alpha.map((entry) => entry.name), ['region', 'shared', 'token']);
+  assert.equal(alpha.find((entry) => entry.name === 'shared').value, 'from alpha');
+  assert.equal(alpha.find((entry) => entry.name === 'token').value, SECRET);
+  assert.doesNotMatch(JSON.stringify(alpha), /beta_only/);
+
+  const beta = selectInjectedEntries(groups, 'beta');
+  assert.deepEqual(beta.map((entry) => entry.name), ['region', 'shared']);
+  assert.equal(beta.find((entry) => entry.name === 'shared').value, 'from global');
+  assert.doesNotMatch(JSON.stringify(beta), /from alpha/);
+
+  const missing = selectInjectedEntries(groups, 'not-present');
+  assert.deepEqual(missing.map((entry) => entry.name), ['region', 'shared']);
+  assert.doesNotMatch(JSON.stringify(missing), /from alpha/);
+  assert.deepEqual(selectInjectedEntries(groups, null).map((entry) => entry.name), ['region', 'shared']);
+});
+
+test('a disabled group blocks its variables regardless of each variable switch', () => {
+  const groups = groupConfig();
+  const alpha = groups.find((group) => group.workspaceId === 'alpha');
+  alpha.enabled = false;
+  const fromAlpha = selectInjectedEntries(groups, 'alpha');
+  assert.deepEqual(fromAlpha.map((entry) => entry.name), ['region', 'shared']);
+  assert.equal(fromAlpha.find((entry) => entry.name === 'shared').value, 'from global');
+  assert.doesNotMatch(JSON.stringify(fromAlpha), new RegExp(SECRET));
+
+  alpha.enabled = true;
+  alpha.variables.find((entry) => entry.name === 'shared').enabled = false;
+  const variableOff = selectInjectedEntries(groups, 'alpha');
+  assert.deepEqual(variableOff.map((entry) => entry.name), ['region', 'shared', 'token']);
+  assert.equal(variableOff.find((entry) => entry.name === 'shared').value, 'from global');
+
+  groups.find((group) => group.kind === 'global').enabled = false;
+  const workspaceOnly = selectInjectedEntries(groups, 'alpha');
+  assert.deepEqual(workspaceOnly.map((entry) => entry.name), ['token']);
+  assert.equal(workspaceOnly[0].name, 'token');
+});
+
+test('issue filtering keeps unrelated workspace diagnostics out of a session', () => {
+  const issues = [
+    { code: 'invalid_type', groupId: 'global', name: 'global_bad' },
+    { code: 'invalid_type', groupId: workspaceGroupId('alpha'), name: 'alpha_bad' },
+    { code: 'invalid_type', groupId: workspaceGroupId('beta'), name: 'beta_bad' },
+  ];
+  assert.deepEqual(filterIssuesForWorkspace(issues, 'alpha').map((item) => item.name), ['global_bad', 'alpha_bad']);
+  assert.deepEqual(filterIssuesForWorkspace(issues, 'missing').map((item) => item.name), ['global_bad']);
+});
+
+test('export and import preserve every group and switch, including secret plaintext', () => {
+  const groups = [
+    ...groupConfig(),
+    {
+      id: 'ws:missing', kind: 'workspace', workspaceId: 'missing', name: 'Unavailable Project',
+      enabled: true, variables: [{ name: 'kept', type: 'string', value: 'still here', description: '', enabled: false }],
+    },
+  ];
+  const document = buildExportDocument(groups, new Date('2026-12-28T02:00:00.000Z'));
+  assert.equal(document.format, 'dsh-variable');
+  assert.equal(document.version, 2);
+  assert.equal(document.exportedAt, '2026-12-28T02:00:00.000Z');
+  assert.equal(document.workspaces[2].workspaceId, 'missing');
+  assert.equal(document.workspaces[0].variables[0].value, SECRET);
+
+  const imported = parseImportDocument(JSON.stringify(document));
+  assert.equal(imported.ok, true);
+  assert.deepEqual(imported.groups, groups);
+
+  const invalidJson = parseImportDocument('{not json');
+  assert.equal(invalidJson.ok, false);
+  assert.equal(invalidJson.errors[0].code, 'invalid_json');
+
+  const wrongFormat = JSON.parse(JSON.stringify(document));
+  wrongFormat.format = 'other-plugin';
+  assert.equal(parseImportDocument(JSON.stringify(wrongFormat)).errors[0].code, 'unsupported_format');
+
+  const wrongVersion = JSON.parse(JSON.stringify(document));
+  wrongVersion.version = 99;
+  assert.equal(parseImportDocument(JSON.stringify(wrongVersion)).errors[0].code, 'unsupported_version');
+
+  const badValue = JSON.parse(JSON.stringify(document));
+  badValue.global.variables[0].type = 'number';
+  badValue.global.variables[0].value = SECRET;
+  const refused = parseImportDocument(JSON.stringify(badValue));
+  assert.equal(refused.ok, false);
+  assert.equal(refused.errors[0].code, 'invalid_number');
+  assert.equal(refused.errors[0].groupId, 'global');
+  assert.doesNotMatch(JSON.stringify(refused.errors), new RegExp(SECRET));
+});
+
+test('a stored workspace group with no workspace survives loading as data', () => {
+  const loaded = parseStoredConfig(serializeConfig([
+    { id: 'global', kind: 'global', enabled: true, variables: [] },
+    {
+      id: 'ws:missing', kind: 'workspace', workspaceId: 'missing', name: 'Missing Project',
+      enabled: false, variables: [{ name: 'v', type: 'string', value: 'x', description: '', enabled: true }],
+    },
+  ]));
+  assert.equal(loaded.loadError, null);
+  assert.equal(loaded.groups[1].workspaceId, 'missing');
+  assert.equal(loaded.groups[1].name, 'Missing Project');
+  assert.equal(loaded.groups[1].enabled, false);
+  assert.equal(loaded.groups[1].variables[0].value, 'x');
 });

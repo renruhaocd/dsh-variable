@@ -5,6 +5,10 @@ import { SECTION_NAME, SECTION_ORDER } from '../index.js';
 import { createHost } from './helpers/fake-host.mjs';
 
 const SECRET = 'sk-do-not-leak-9f3a';
+const savedGlobal = (host) => {
+  const saved = JSON.parse(host.saved());
+  return Array.isArray(saved) ? saved : saved.global.variables;
+};
 
 test('scenario 1: add, edit, delete and save variables', async () => {
   const host = createHost();
@@ -24,7 +28,7 @@ test('scenario 1: add, edit, delete and save variables', async () => {
   assert.equal(added.data.ok, true);
   assert.deepEqual(added.data.variables.map((item) => item.name), ['project_name', 'retries', 'verbose']);
 
-  const stored = JSON.parse(host.saved());
+  const stored = savedGlobal(host);
   assert.equal(stored.length, 3);
   assert.equal(stored[0].value, 'My App');
 
@@ -42,7 +46,7 @@ test('scenario 1: add, edit, delete and save variables', async () => {
     { name: 'project_name', type: 'string', value: 'Renamed App', description: 'the product', enabled: true, masked: false },
     { name: 'verbose', type: 'boolean', value: 'true', description: '', enabled: true, masked: false },
   ]);
-  assert.deepEqual(JSON.parse(host.saved()).map((item) => item.name), ['project_name', 'verbose']);
+  assert.deepEqual(savedGlobal(host).map((item) => item.name), ['project_name', 'verbose']);
 
   host.dispose();
 });
@@ -201,7 +205,7 @@ test('scenario 5d: an invalid submission is refused and nothing is persisted', a
     'duplicate_name', 'invalid_name', 'empty_value', 'invalid_type', 'invalid_number',
   ]);
   assert.deepEqual(refused.data.errors.map((item) => item.index), [1, 2, 3, 4, 5]);
-  assert.equal(JSON.parse(host.saved()).length, 1);
+  assert.equal(savedGlobal(host).length, 1);
 
   const malformed = await host.request('POST', '{not json');
   assert.equal(malformed.status, 400);
@@ -225,7 +229,7 @@ test('scenario 5e: a failing persistence keeps the session and the stored config
   assert.equal(failed.data.code, 'PERSIST_FAILED');
   assert.match(failed.data.message, /保存失败/);
   assert.match(host.prompt(), /"v"/);
-  assert.equal(JSON.parse(host.saved())[0].value, 'v');
+  assert.equal(savedGlobal(host)[0].value, 'v');
   host.dispose();
 });
 
@@ -252,7 +256,7 @@ test('a secret reaches the model but never the browser or an error', async () =>
     ],
   });
   assert.equal(kept.data.ok, true);
-  assert.equal(JSON.parse(host.saved())[0].value, SECRET);
+  assert.equal(savedGlobal(host)[0].value, SECRET);
 
   // A refused write names rows and codes, never a value.
   const refused = await host.request('POST', {
@@ -329,5 +333,318 @@ test('saving restarts the plugin once and keeps the route available', async () =
   assert.equal(host.state.restarts, 1);
   const read = await host.request('GET');
   assert.equal(read.data.variables.length, 1);
+  host.dispose();
+});
+
+const v = (name, value, extra = {}) => ({
+  name, type: 'string', value, description: '', enabled: true, ...extra,
+});
+
+function grouped({ globalEnabled = true, global = [], workspaces = [] }) {
+  return JSON.stringify({
+    version: 2,
+    global: { enabled: globalEnabled, variables: global },
+    workspaces,
+  });
+}
+
+const WORKSPACES = [
+  { id: 'alpha', title: 'Alpha Project', sessions: ['session-alpha'] },
+  { id: 'beta', title: 'Beta Project', sessions: ['session-beta'] },
+  { id: 'unused', title: 'Unused Project', sessions: [] },
+];
+
+const session = (id, extra = {}) => ({ id, header: { id, ...extra } });
+
+const GROUPED_PROMPT_CONFIG = grouped({
+  global: [
+    v('global_only', 'GLOBAL'),
+    v('shared', 'from-global'),
+    v('global_off', 'HIDDEN', { enabled: false }),
+  ],
+  workspaces: [
+    {
+      workspaceId: 'alpha', name: 'Alpha Snapshot', enabled: true,
+      variables: [
+        v('alpha_only', 'ALPHA'),
+        v('shared', 'from-alpha'),
+        { name: 'alpha_token', type: 'secret', value: SECRET, description: '', enabled: true },
+      ],
+    },
+    {
+      workspaceId: 'beta', name: 'Beta Snapshot', enabled: true,
+      variables: [v('beta_only', 'BETA')],
+    },
+  ],
+});
+
+test('a workspace session receives the default group and only its own group', async () => {
+  const host = createHost({ config: { variables: GROUPED_PROMPT_CONFIG }, workspaces: WORKSPACES });
+  const alpha = host.prompt({ session: session('session-alpha') });
+  assert.match(alpha, /- global_only \(string\) = "GLOBAL"/);
+  assert.match(alpha, /- alpha_only \(string\) = "ALPHA"/);
+  assert.match(alpha, /- shared \(string\) = "from-alpha"/);
+  assert.match(alpha, new RegExp(`- alpha_token \\(secret\\) = "${SECRET}"`));
+  assert.doesNotMatch(alpha, /from-global/);
+  assert.doesNotMatch(alpha, /beta_only|"BETA"|global_off|"HIDDEN"/);
+
+  const beta = host.prompt({ session: session('session-beta') });
+  assert.match(beta, /- global_only \(string\) = "GLOBAL"/);
+  assert.match(beta, /- shared \(string\) = "from-global"/);
+  assert.match(beta, /- beta_only \(string\) = "BETA"/);
+  assert.doesNotMatch(beta, /alpha_only|"ALPHA"/);
+
+  const ungrouped = host.prompt({ session: session('not-in-a-workspace') });
+  assert.match(ungrouped, /- shared \(string\) = "from-global"/);
+  assert.doesNotMatch(ungrouped, /alpha_only|beta_only|alpha_token/);
+  assert.doesNotMatch(host.prompt(), /alpha_only|beta_only/);
+  host.dispose();
+});
+
+test('a child session inherits its parent workspace group', async () => {
+  const host = createHost({
+    config: { variables: GROUPED_PROMPT_CONFIG },
+    workspaces: [{ id: 'alpha', title: 'Alpha Project', sessions: ['root'] }],
+    sessions: [{ id: 'root' }, { id: 'child', parentSession: 'root' }],
+  });
+  const child = host.prompt({ session: session('child', { parentSession: 'root' }) });
+  assert.match(child, /- alpha_only \(string\) = "ALPHA"/);
+  assert.match(child, /- shared \(string\) = "from-alpha"/);
+  assert.doesNotMatch(child, /beta_only/);
+  host.dispose();
+});
+
+test('group and variable switches are independent, and group switch wins', async () => {
+  const host = createHost({ config: { variables: GROUPED_PROMPT_CONFIG }, workspaces: WORKSPACES });
+  const initial = await host.request('GET');
+  const groups = initial.data.groups;
+  const alpha = groups.find((group) => group.workspaceId === 'alpha');
+  assert.equal(alpha.name, 'Alpha Project', 'the live workspace title names the group');
+  assert.equal(alpha.available, true);
+  alpha.enabled = false;
+  const saved = await host.request('POST', { groups });
+  assert.equal(saved.data.ok, true);
+
+  const alphaPrompt = host.prompt({ session: session('session-alpha') });
+  assert.match(alphaPrompt, /- global_only \(string\) = "GLOBAL"/);
+  assert.match(alphaPrompt, /- shared \(string\) = "from-global"/);
+  assert.doesNotMatch(alphaPrompt, /alpha_only|alpha_token|from-alpha/);
+  const stored = JSON.parse(host.saved());
+  const storedAlpha = stored.workspaces.find((group) => group.workspaceId === 'alpha');
+  assert.equal(storedAlpha.enabled, false);
+  assert.deepEqual(storedAlpha.variables.map((item) => item.enabled), [true, true, true],
+    'disabling the group leaves every variable switch unchanged');
+
+  // Re-enabling the group restores its previously enabled variables.
+  const current = (await host.request('GET')).data.groups;
+  current.find((group) => group.workspaceId === 'alpha').enabled = true;
+  current.find((group) => group.kind === 'global').enabled = false;
+  await host.request('POST', { groups: current });
+  const workspaceOnly = host.prompt({ session: session('session-alpha') });
+  assert.doesNotMatch(workspaceOnly, /global_only|shared \(string\) = "from-global"/);
+  assert.match(workspaceOnly, /- alpha_only \(string\) = "ALPHA"/);
+  assert.match(workspaceOnly, /- shared \(string\) = "from-alpha"/);
+  assert.match(workspaceOnly, /alpha_token/);
+  host.dispose();
+});
+
+test('a disabled workspace variable does not hide the default variable of the same name', async () => {
+  const host = createHost({
+    config: {
+      variables: grouped({
+        global: [v('shared', 'from-global')],
+        workspaces: [{
+          workspaceId: 'alpha', name: 'Alpha', enabled: true,
+          variables: [v('shared', 'from-alpha', { enabled: false }), v('alpha_only', 'A')],
+        }],
+      }),
+    },
+    workspaces: WORKSPACES,
+  });
+  const prompt = host.prompt({ session: session('session-alpha') });
+  assert.match(prompt, /- shared \(string\) = "from-global"/);
+  assert.match(prompt, /- alpha_only \(string\) = "A"/);
+  assert.doesNotMatch(prompt, /from-alpha/);
+  host.dispose();
+});
+
+test('a missing workspace group is retained, marked unavailable and never injected', async () => {
+  const config = grouped({
+    global: [v('g', 'G')],
+    workspaces: [
+      { workspaceId: 'alpha', name: 'Old Name', enabled: true, variables: [v('a', 'A')] },
+      { workspaceId: 'gone', name: 'Gone Project', enabled: true, variables: [v('gone_var', 'GONE')] },
+    ],
+  });
+  const host = createHost({ config: { variables: config }, workspaces: WORKSPACES });
+  const read = await host.request('GET');
+  const missing = read.data.groups.find((group) => group.workspaceId === 'gone');
+  assert.equal(missing.available, false);
+  assert.equal(missing.name, 'Gone Project');
+  assert.equal(missing.enabled, true);
+  assert.equal(missing.variables[0].name, 'gone_var');
+
+  const saved = await host.request('POST', { groups: read.data.groups });
+  assert.equal(saved.data.ok, true);
+  const stored = JSON.parse(host.saved());
+  assert.ok(stored.workspaces.some((group) => group.workspaceId === 'gone' && group.name === 'Gone Project'));
+  assert.doesNotMatch(host.prompt({ session: session('any') }), /gone_var|"GONE"/);
+  host.dispose();
+});
+
+test('workspace and group diagnostics from another workspace never reach a session', () => {
+  const host = createHost({
+    config: {
+      variables: grouped({
+        global: [v('good', 'G')],
+        workspaces: [
+          { workspaceId: 'alpha', name: 'Alpha', enabled: true, variables: [v('a_good', 'A')] },
+          {
+            workspaceId: 'beta', name: 'Beta', enabled: true,
+            variables: [{ name: 'beta_bad', type: 'date', value: 'x', description: '', enabled: true }],
+          },
+        ],
+      }),
+    },
+    workspaces: WORKSPACES,
+  });
+  const alpha = host.prompt({ session: session('session-alpha') });
+  assert.match(alpha, /a_good/);
+  assert.doesNotMatch(alpha, /beta_bad|invalid_type/);
+  const beta = host.prompt({ session: session('session-beta') });
+  assert.match(beta, /Variable configuration notice/);
+  assert.match(beta, /beta_bad \(invalid_type\)/);
+  host.dispose();
+});
+
+test('the legacy variables POST updates only the default group and preserves workspace groups', async () => {
+  const host = createHost({ config: { variables: GROUPED_PROMPT_CONFIG }, workspaces: WORKSPACES });
+  const saved = await host.request('POST', {
+    variables: [v('global_only', 'UPDATED'), v('shared', 'new-global')],
+  });
+  assert.equal(saved.data.ok, true);
+  const stored = JSON.parse(host.saved());
+  assert.deepEqual(stored.global.variables.map((item) => item.value), ['UPDATED', 'new-global']);
+  assert.equal(stored.workspaces.length, 2);
+  assert.equal(stored.workspaces[0].variables[0].value, 'ALPHA');
+  host.dispose();
+});
+
+test('reveals are scoped to a group when the same secret name exists in several groups', async () => {
+  const host = createHost({
+    config: {
+      variables: grouped({
+        global: [{ name: 'token', type: 'secret', value: 'global-secret', description: '', enabled: true }],
+        workspaces: [
+          {
+            workspaceId: 'alpha', name: 'Alpha', enabled: true,
+            variables: [{ name: 'token', type: 'secret', value: 'alpha-secret', description: '', enabled: true }],
+          },
+          {
+            workspaceId: 'beta', name: 'Beta', enabled: true,
+            variables: [{ name: 'token', type: 'secret', value: 'beta-secret', description: '', enabled: true }],
+          },
+        ],
+      }),
+    },
+    workspaces: WORKSPACES,
+  });
+  assert.equal((await host.request('GET', undefined, '?reveal=token')).data.value, 'global-secret');
+  assert.equal((await host.request('GET', undefined, '?reveal=token&group=ws%3Aalpha')).data.value, 'alpha-secret');
+  assert.equal((await host.request('GET', undefined, '?reveal=token&group=ws%3Abeta')).data.value, 'beta-secret');
+  assert.equal((await host.request('GET', undefined, '?reveal=token&group=ws%3Anope')).status, 404);
+  const list = await host.request('GET');
+  assert.doesNotMatch(JSON.stringify(list.data), /global-secret|alpha-secret|beta-secret/);
+  host.dispose();
+});
+
+test('export includes every group, switch and secret plaintext while the normal list stays masked', async () => {
+  const host = createHost({ config: { variables: GROUPED_PROMPT_CONFIG }, workspaces: WORKSPACES });
+  const list = await host.request('GET');
+  assert.doesNotMatch(JSON.stringify(list.data), new RegExp(SECRET));
+  const exported = await host.export();
+  assert.equal(exported.status, 200);
+  assert.equal(exported.data.format, 'dsh-variable');
+  assert.equal(exported.data.version, 2);
+  assert.match(exported.data.exportedAt, /^\d{4}-\d{2}-\d{2}T/);
+  assert.equal(exported.data.global.variables[0].value, 'GLOBAL');
+  assert.equal(exported.data.workspaces.length, 2);
+  assert.equal(exported.data.workspaces[0].name, 'Alpha Project');
+  assert.equal(exported.data.workspaces[0].variables[2].value, SECRET);
+  assert.equal(exported.data.workspaces[1].enabled, true);
+  host.dispose();
+});
+
+test('overwrite import replaces every group, preserves missing groups and applies immediately', async () => {
+  const source = createHost({ config: { variables: GROUPED_PROMPT_CONFIG }, workspaces: WORKSPACES });
+  const exported = await source.export();
+  source.dispose();
+
+  const target = createHost({
+    config: {
+      variables: JSON.stringify([{ name: 'old', type: 'string', value: 'OLD', description: '', enabled: true }]),
+    },
+    workspaces: [
+      { id: 'alpha', title: 'Renamed Alpha', sessions: ['session-alpha'] },
+      { id: 'beta', title: 'Beta Local', sessions: ['session-beta'] },
+    ],
+  });
+  const imported = await target.import(exported.text);
+  assert.equal(imported.status, 200);
+  assert.equal(imported.data.ok, true);
+  const alpha = imported.data.groups.find((group) => group.workspaceId === 'alpha');
+  assert.equal(alpha.name, 'Renamed Alpha');
+  assert.equal(alpha.enabled, true);
+  const stored = JSON.parse(target.saved());
+  assert.equal(stored.global.variables.some((item) => item.name === 'old'), false);
+  assert.equal(stored.global.variables[0].value, 'GLOBAL');
+  assert.equal(stored.workspaces[0].variables[2].value, SECRET);
+
+  const prompt = target.prompt({ session: session('session-alpha') });
+  assert.match(prompt, /- global_only \(string\) = "GLOBAL"/);
+  assert.match(prompt, /- alpha_only \(string\) = "ALPHA"/);
+  assert.match(prompt, /- shared \(string\) = "from-alpha"/);
+  assert.doesNotMatch(prompt, /"OLD"/);
+  assert.doesNotMatch(prompt, /beta_only/);
+  target.dispose();
+});
+
+test('an invalid import is refused without changing the stored configuration or echoing values', async () => {
+  const host = createHost({
+    config: { variables: JSON.stringify([v('kept', 'KEEP')]) },
+    workspaces: WORKSPACES,
+  });
+  const malformed = await host.import('{not json');
+  assert.equal(malformed.status, 400);
+  assert.equal(malformed.data.code, 'IMPORT_INVALID');
+  assert.equal(malformed.data.errors[0].code, 'invalid_json');
+  assert.equal(JSON.parse(host.saved())[0].value, 'KEEP');
+
+  const wrongFormat = await host.import(JSON.stringify({
+    format: 'other', exportedAt: '', version: 2,
+    global: { enabled: true, variables: [{ name: 'x', type: 'string', value: SECRET }] },
+    workspaces: [],
+  }));
+  assert.equal(wrongFormat.status, 400);
+  assert.equal(wrongFormat.data.errors[0].code, 'unsupported_format');
+  assert.doesNotMatch(JSON.stringify(wrongFormat.data), new RegExp(SECRET));
+  assert.equal(JSON.parse(host.saved())[0].value, 'KEEP');
+  host.dispose();
+});
+
+test('grouped configuration still loads when workspace grouping services are absent', async () => {
+  const host = createHost({
+    config: { variables: GROUPED_PROMPT_CONFIG },
+    services: { workspaceRegistry: false },
+  });
+  const read = await host.request('GET');
+  assert.equal(read.data.ok, true);
+  assert.deepEqual(read.data.workspaces, []);
+  const alphaGroup = read.data.groups.find((group) => group.workspaceId === 'alpha');
+  assert.equal(alphaGroup.available, false);
+  assert.equal(alphaGroup.name, 'Alpha Snapshot');
+  const prompt = host.prompt({ session: session('session-alpha') });
+  assert.match(prompt, /- global_only \(string\) = "GLOBAL"/);
+  assert.doesNotMatch(prompt, /alpha_only|alpha_token/);
   host.dispose();
 });
