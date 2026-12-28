@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 
 import { SECTION_NAME, SECTION_ORDER } from '../index.js';
@@ -573,6 +576,70 @@ test('export includes every group, switch and secret plaintext while the normal 
   assert.equal(exported.data.workspaces[0].variables[2].value, SECRET);
   assert.equal(exported.data.workspaces[1].enabled, true);
   host.dispose();
+});
+
+test('export writes the chosen filename into the directory returned by the native picker', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-variable-host-export-'));
+  const host = createHost({
+    config: { variables: GROUPED_PROMPT_CONFIG },
+    workspaces: WORKSPACES,
+    exportDirectory: directory,
+  });
+  try {
+    const written = await host.exportToDirectory('my-variables');
+    assert.equal(written.status, 200);
+    assert.equal(written.data.ok, true);
+    assert.equal(written.data.cancelled, false);
+    assert.equal(written.data.filename, 'my-variables.json');
+    const target = path.join(directory, 'my-variables.json');
+    assert.equal(written.data.path, target);
+    assert.equal(fs.existsSync(target), true);
+    const document = JSON.parse(fs.readFileSync(target, 'utf8'));
+    assert.equal(document.format, 'dsh-variable');
+    assert.equal(document.global.variables[0].value, 'GLOBAL');
+    assert.equal(document.workspaces[0].variables[2].value, SECRET);
+    assert.doesNotMatch(JSON.stringify(written.data), new RegExp(SECRET));
+
+    const again = await host.exportToDirectory('my-variables.json');
+    assert.equal(again.status, 409);
+    assert.equal(again.data.code, 'FILE_EXISTS');
+    assert.equal(JSON.parse(fs.readFileSync(target, 'utf8')).global.variables[0].value, 'GLOBAL');
+
+    const invalid = await host.exportToDirectory('../escape.json');
+    assert.equal(invalid.status, 400);
+    assert.equal(invalid.data.code, 'INVALID_FILENAME');
+    assert.deepEqual(fs.readdirSync(directory), ['my-variables.json']);
+    assert.equal(host.state.restarts, 0);
+  } finally {
+    host.dispose();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('export reports a cancelled directory choice and flags an unavailable native picker', async () => {
+  const cancelled = createHost({
+    config: { variables: GROUPED_PROMPT_CONFIG },
+    workspaces: WORKSPACES,
+    exportDirectory: null,
+  });
+  const result = await cancelled.exportToDirectory('variables.json');
+  assert.equal(result.status, 200);
+  assert.deepEqual(result.data, { ok: true, cancelled: true });
+  cancelled.dispose();
+
+  const unavailable = createHost({
+    config: { variables: GROUPED_PROMPT_CONFIG },
+    workspaces: WORKSPACES,
+    services: { directoryPicker: false },
+  });
+  const refused = await unavailable.exportToDirectory('variables.json');
+  assert.equal(refused.status, 503);
+  assert.equal(refused.data.code, 'PICKER_UNAVAILABLE');
+  const download = await unavailable.export();
+  assert.equal(download.status, 200);
+  assert.equal(download.data.format, 'dsh-variable');
+  assert.equal(download.data.workspaces[0].variables[2].value, SECRET);
+  unavailable.dispose();
 });
 
 test('overwrite import replaces every group, preserves missing groups and applies immediately', async () => {

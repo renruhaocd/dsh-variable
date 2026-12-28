@@ -27,6 +27,7 @@ export function createHost(options = {}) {
       systemPrompt: true,
       configEditor: true,
       workspaceRegistry: true,
+      directoryPicker: options.directoryPicker !== false,
       sessions: options.sessions !== undefined,
       ...(options.services ?? {}),
     },
@@ -83,6 +84,14 @@ export function createHost(options = {}) {
             title: workspace.title,
             sessionIds: workspace.sessionIds,
           };
+        },
+      },
+      directoryPicker: {
+        capability: () => options.directoryPickerCapability ?? {
+          kind: 'native',
+          pick: async () => (typeof options.exportDirectory === 'function'
+            ? options.exportDirectory()
+            : options.exportDirectory ?? null),
         },
       },
       sessions: {
@@ -161,6 +170,17 @@ export function createHost(options = {}) {
       let data = null;
       try { data = JSON.parse(text); } catch { data = null; }
       return { status: response.status, text, data };
+    },
+    /** Choose the fake directory and write the export through the real route. */
+    async exportToDirectory(filename = 'dsh-variable-test.json') {
+      const route = state.routes.get(EXPORT_ROUTE_PATH);
+      if (route === undefined) throw new Error('export route is not registered');
+      const response = await route.fetch(new Request(`http://host${EXPORT_ROUTE_PATH}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ filename }),
+      }));
+      return { status: response.status, data: await response.json() };
     },
     /** Overwrite the configuration with the content of an exported file. */
     async import(text) {
