@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 
 import { createHost } from './helpers/fake-host.mjs';
@@ -18,6 +21,12 @@ function fetchFromHost(host, { dropPostResponse = false } = {}) {
     const method = init.method ?? 'GET';
     const body = init.body === undefined ? undefined : JSON.parse(init.body);
     if (typeof url === 'string' && url.startsWith('/api/dsh-variable/export')) {
+      if (method === 'POST') {
+        const exported = await host.exportToDirectory(body?.filename);
+        return new Response(JSON.stringify(exported.data), {
+          status: exported.status, headers: { 'content-type': 'application/json' },
+        });
+      }
       const exported = await host.export();
       return new Response(exported.text, {
         status: exported.status, headers: { 'content-type': 'application/json; charset=utf-8' },
@@ -67,6 +76,13 @@ async function addVariable(page, tree, { name, value, type = 'string', descripti
 
 async function switchGroup(page, tree, id) {
   byTestId(tree, 'group-select').props.onChange({ target: { value: id } });
+  return page.harness.settle();
+}
+
+async function chooseImportFile(page, tree, file) {
+  byTestId(tree, 'import-file').props.onChange({
+    target: { value: `C:\\fakepath\\${file.name}`, files: [file] },
+  });
   return page.harness.settle();
 }
 
@@ -1054,18 +1070,11 @@ test('import asks for overwrite confirmation, cancels safely and replaces everyt
     workspaces: [{ id: 'alpha', title: 'Alpha Live', sessions: ['s-alpha'] }],
   });
   const page = mountPage({ fetchImpl: fetchFromHost(host) });
-  const previousPicker = globalThis.showOpenFilePicker;
-  globalThis.showOpenFilePicker = async () => [{
-    getFile: async () => ({
-      name: 'backup.json',
-      size: exportedText.length,
-      text: async () => exportedText,
-    }),
-  }];
   try {
     let tree = await page.harness.settle();
-    byTestId(tree, 'import').props.onClick();
-    tree = await page.harness.settle();
+    tree = await chooseImportFile(page, tree, {
+      name: 'backup.json', size: exportedText.length, text: async () => exportedText,
+    });
     assert.ok(byTestId(tree, 'import-confirm'));
     assert.equal(byTestId(tree, 'import-confirm').props.role, 'dialog');
     assert.match(textOf(byTestId(tree, 'import-confirm-text')), /backup\.json/);
@@ -1083,8 +1092,9 @@ test('import asks for overwrite confirmation, cancels safely and replaces everyt
     // An unsaved local edit is warned about and removed by the confirmed import.
     tree = await addVariable(page, tree, { name: 'unsaved_local', value: 'LOCAL' });
     assert.ok(byTestId(tree, 'unsaved'));
-    byTestId(tree, 'import').props.onClick();
-    tree = await page.harness.settle();
+    tree = await chooseImportFile(page, tree, {
+      name: 'backup.json', size: exportedText.length, text: async () => exportedText,
+    });
     byTestId(tree, 'confirm-import').props.onClick();
     tree = await page.harness.settle();
     assert.equal(byTestId(tree, 'import-confirm'), undefined);
@@ -1110,8 +1120,6 @@ test('import asks for overwrite confirmation, cancels safely and replaces everyt
     assert.match(host.prompt({ session: { id: 's-alpha', header: { id: 's-alpha' } } }),
       /- global_new \(string\) = "GLOBAL-NEW"/);
   } finally {
-    if (previousPicker === undefined) delete globalThis.showOpenFilePicker;
-    else globalThis.showOpenFilePicker = previousPicker;
     await page.restore();
   }
 });
@@ -1121,14 +1129,11 @@ test('an invalid import keeps the dialog open with an error and leaves the store
     config: { variables: JSON.stringify([{ name: 'old_var', type: 'string', value: 'OLD', enabled: true }]) },
   });
   const page = mountPage({ fetchImpl: fetchFromHost(host) });
-  const previousPicker = globalThis.showOpenFilePicker;
-  globalThis.showOpenFilePicker = async () => [{
-    getFile: async () => ({ name: 'broken.json', size: 8, text: async () => '{not json' }),
-  }];
   try {
     let tree = await page.harness.settle();
-    byTestId(tree, 'import').props.onClick();
-    tree = await page.harness.settle();
+    tree = await chooseImportFile(page, tree, {
+      name: 'broken.json', size: 8, text: async () => '{not json',
+    });
     byTestId(tree, 'confirm-import').props.onClick();
     tree = await page.harness.settle();
     assert.ok(byTestId(tree, 'import-confirm'));
@@ -1140,27 +1145,23 @@ test('an invalid import keeps the dialog open with an error and leaves the store
     tree = await page.harness.settle();
     assert.equal(byTestId(tree, 'import-confirm'), undefined);
   } finally {
-    if (previousPicker === undefined) delete globalThis.showOpenFilePicker;
-    else globalThis.showOpenFilePicker = previousPicker;
     await page.restore();
   }
 });
 
-test('the fallback file input opens the same overwrite confirmation', async () => {
+test('the page offers a local JSON file input for import', async () => {
   const host = createHost({
     config: { variables: JSON.stringify([{ name: 'old_var', type: 'string', value: 'OLD', enabled: true }]) },
   });
   const page = mountPage({ fetchImpl: fetchFromHost(host) });
-  const text = (await host.export()).text;
   try {
     let tree = await page.harness.settle();
-    byTestId(tree, 'import-file').props.onChange({
-      target: {
-        value: 'C:\\fakepath\\selected.json',
-        files: [{ name: 'selected.json', size: text.length, text: async () => text }],
-      },
+    const input = byTestId(tree, 'import-file');
+    assert.equal(input.props.type, 'file');
+    assert.match(input.props.accept, /\.json/);
+    tree = await chooseImportFile(page, tree, {
+      name: 'selected.json', size: 20, text: async () => (await host.export()).text,
     });
-    tree = await page.harness.settle();
     assert.match(textOf(byTestId(tree, 'import-confirm-text')), /selected\.json/);
     byTestId(tree, 'cancel-import').props.onClick();
     await page.harness.settle();
@@ -1170,6 +1171,7 @@ test('the fallback file input opens the same overwrite confirmation', async () =
 });
 
 test('export writes the complete configuration, including secrets, to the file and location chosen by the user', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-variable-export-'));
   const host = createHost({
     config: {
       variables: JSON.stringify({
@@ -1188,31 +1190,25 @@ test('export writes the complete configuration, including secrets, to the file a
       }),
     },
     workspaces: [{ id: 'alpha', title: 'Alpha Project', sessions: [] }],
+    exportDirectory: directory,
   });
   const page = mountPage({ fetchImpl: fetchFromHost(host) });
-  const previousPicker = globalThis.showSaveFilePicker;
-  let pickerOptions = null;
-  let written = '';
-  let closed = false;
-  globalThis.showSaveFilePicker = async (options) => {
-    pickerOptions = options;
-    return {
-      name: 'my-variables.json',
-      createWritable: async () => ({
-        write: async (text) => { written += text; },
-        close: async () => { closed = true; },
-      }),
-    };
-  };
   try {
     let tree = await page.harness.settle();
     assert.equal(byTestId(tree, 'export').props.disabled, false);
     byTestId(tree, 'export').props.onClick();
     tree = await page.harness.settle();
-    assert.equal(closed, true);
-    assert.match(pickerOptions.suggestedName, /^dsh-variable-\d{8}-\d{6}\.json$/);
-    assert.deepEqual(pickerOptions.types[0].accept['application/json'], ['.json']);
-    const document = JSON.parse(written);
+    assert.ok(byTestId(tree, 'export-dialog'));
+    assert.match(byTestId(tree, 'export-filename').props.value, /^dsh-variable-\d{8}-\d{6}\.json$/);
+    assert.equal(fs.readdirSync(directory).length, 0, 'nothing is written before the user confirms');
+    byTestId(tree, 'export-filename').props.onChange({ target: { value: 'my-variables' } });
+    tree = await page.harness.settle();
+    byTestId(tree, 'confirm-export').props.onClick();
+    tree = await page.harness.settle();
+    assert.equal(byTestId(tree, 'export-dialog'), undefined);
+    const target = path.join(directory, 'my-variables.json');
+    assert.equal(fs.existsSync(target), true, 'the Host wrote to the chosen directory');
+    const document = JSON.parse(fs.readFileSync(target, 'utf8'));
     assert.equal(document.format, 'dsh-variable');
     assert.equal(document.version, 2);
     assert.equal(document.global.enabled, false);
@@ -1224,9 +1220,46 @@ test('export writes the complete configuration, including secrets, to the file a
     assert.match(textOf(byTestId(tree, 'notice')), /敏感变量明文/);
     assert.doesNotMatch(JSON.stringify(tree), new RegExp(SECRET));
     assert.equal(host.state.restarts, 0, 'export does not rewrite the configuration');
+
+    // A second export to the same filename refuses to overwrite silently.
+    byTestId(tree, 'export').props.onClick();
+    tree = await page.harness.settle();
+    byTestId(tree, 'export-filename').props.onChange({ target: { value: 'my-variables' } });
+    tree = await page.harness.settle();
+    byTestId(tree, 'confirm-export').props.onClick();
+    tree = await page.harness.settle();
+    assert.ok(byTestId(tree, 'export-dialog'));
+    assert.match(textOf(byTestId(tree, 'export-error')), /已存在同名文件/);
+    assert.equal(textOf(byTestId(tree, 'confirm-export')), '选择目录并导出');
+    byTestId(tree, 'cancel-export').props.onClick();
+    tree = await page.harness.settle();
+    assert.equal(byTestId(tree, 'export-dialog'), undefined);
   } finally {
-    if (previousPicker === undefined) delete globalThis.showSaveFilePicker;
-    else globalThis.showSaveFilePicker = previousPicker;
+    await page.restore();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('cancelling the system directory picker keeps the export dialog open for retry', async () => {
+  const host = createHost({
+    config: { variables: JSON.stringify([{ name: 'saved', type: 'string', value: 'S', enabled: true }]) },
+    exportDirectory: null,
+  });
+  const page = mountPage({ fetchImpl: fetchFromHost(host) });
+  try {
+    let tree = await page.harness.settle();
+    byTestId(tree, 'export').props.onClick();
+    tree = await page.harness.settle();
+    byTestId(tree, 'confirm-export').props.onClick();
+    tree = await page.harness.settle();
+    assert.ok(byTestId(tree, 'export-dialog'), 'the modal remains after cancelling the folder chooser');
+    assert.equal(byTestId(tree, 'export-error'), undefined);
+    assert.equal(byTestId(tree, 'confirm-export').props.disabled, false);
+    assert.equal(byTestId(tree, 'notice'), undefined);
+    byTestId(tree, 'cancel-export').props.onClick();
+    tree = await page.harness.settle();
+    assert.equal(byTestId(tree, 'export-dialog'), undefined);
+  } finally {
     await page.restore();
   }
 });

@@ -167,6 +167,11 @@ window.__ModuleLoader__.load({
         importReadFailed: '读取所选文件失败。',
         importTooLarge: '导入文件过大，无法读取。',
         exportNeedsSave: '请先保存或放弃未保存的修改，再导出。',
+        exportTitle: '导出变量',
+        exportDialogHint: '确认文件名后，将打开系统目录选择器，由你选择保存文件夹；文件会写到所选目录，包含全部变量和敏感变量明文。',
+        exportFilenameLabel: '文件名',
+        chooseExportDirectory: '选择目录并导出',
+        exportFilenameInvalid: '文件名不合法：请填写不含路径分隔符的文件名，最长 200 个字符。',
         exported: '已导出到「{name}」。文件包含敏感变量明文，请妥善保管。',
         downloaded: '当前环境不支持自选保存位置，已将「{name}」保存到浏览器默认下载目录。文件包含敏感变量明文，请妥善保管。',
         exportFailed: '导出失败，未生成文件。',
@@ -308,6 +313,11 @@ window.__ModuleLoader__.load({
         importReadFailed: 'The selected file could not be read.',
         importTooLarge: 'The selected file is too large to read.',
         exportNeedsSave: 'Save or discard unsaved edits before exporting.',
+        exportTitle: 'Export variables',
+        exportDialogHint: 'Confirm the filename, then choose a destination folder in the system directory picker. The file is written to the selected folder and contains all variables, including secret plaintext.',
+        exportFilenameLabel: 'Filename',
+        chooseExportDirectory: 'Choose folder and export',
+        exportFilenameInvalid: 'Invalid filename: use a name without path separators and at most 200 characters.',
         exported: 'Exported to "{name}". The file contains secret plaintext; keep it safe.',
         downloaded: 'This environment cannot choose a save location, so "{name}" was saved to the browser downloads folder. The file contains secret plaintext; keep it safe.',
         exportFailed: 'Export failed; no file was written.',
@@ -592,19 +602,19 @@ window.__ModuleLoader__.load({
       return changes;
     }
 
-    function pickerFunction(name) {
-      const scope = typeof window !== 'undefined' ? window : globalThis;
-      return typeof scope?.[name] === 'function' ? scope[name].bind(scope) : null;
-    }
-
-    function isAbort(error) {
-      return error?.name === 'AbortError';
-    }
-
     function exportTimestamp(date = new Date()) {
       const pad = (value) => String(value).padStart(2, '0');
       return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}`
         + `-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`;
+    }
+
+    /** Mirror the Host's filename rule before asking for a directory. */
+    function normalizeExportName(value) {
+      let name = String(value ?? '').trim();
+      if (name === '' || name === '.' || name === '..' || name.length > 200) return null;
+      if (/[<>:"/\\|?*\u0000-\u001f]/u.test(name)) return null;
+      if (!/\.json$/iu.test(name)) name += '.json';
+      return name;
     }
 
     /** Last-resort download when the browser cannot show a save-location picker. */
@@ -695,7 +705,7 @@ window.__ModuleLoader__.load({
       const [confirmDiscard, setConfirmDiscard] = useState(false);
       const [groupDialog, setGroupDialog] = useState(null);
       const [pendingImport, setPendingImport] = useState(null);
-      const [exporting, setExporting] = useState(false);
+      const [exportDialog, setExportDialog] = useState(null);
       const [search, setSearch] = useState('');
       const [page, setPage] = useState(1);
       const mounted = useRef(true);
@@ -706,9 +716,12 @@ window.__ModuleLoader__.load({
       const discardCancelRef = useRef(null);
       const groupCancelRef = useRef(null);
       const importCancelRef = useRef(null);
+      const exportCancelRef = useRef(null);
+      const exportNameRef = useRef(null);
       const fileInputRef = useRef(null);
       const noticeRef = useRef(null);
 
+      const exporting = exportDialog?.busy === true;
       const activeGroup = groups.find((group) => group.id === selectedGroupId)
         ?? groups.find((group) => group.kind === 'global')
         ?? groups[0];
@@ -868,6 +881,21 @@ window.__ModuleLoader__.load({
         document.addEventListener('keydown', onKeyDown, true);
         return () => document.removeEventListener('keydown', onKeyDown, true);
       }, [pendingImport]);
+
+      useEffect(() => {
+        if (exportDialog === null) return undefined;
+        focus(exportNameRef);
+        if (typeof document === 'undefined') return undefined;
+        const onKeyDown = (event) => {
+          if (event.key === 'Escape' && exportDialog.busy !== true) {
+            event.preventDefault();
+            event.stopPropagation();
+            setExportDialog(null);
+          }
+        };
+        document.addEventListener('keydown', onKeyDown, true);
+        return () => document.removeEventListener('keydown', onKeyDown, true);
+      }, [exportDialog]);
 
       const openAdd = () => {
         setNotice(null);
@@ -1146,23 +1174,9 @@ window.__ModuleLoader__.load({
         }
       };
 
-      const openImport = async () => {
+      const openImport = () => {
         setNotice(null);
-        const picker = pickerFunction('showOpenFilePicker');
-        if (picker === null) {
-          try { fileInputRef.current?.click?.(); } catch { /* picker unavailable */ }
-          return;
-        }
-        try {
-          const handles = await picker({
-            multiple: false,
-            types: [{ description: 'JSON', accept: { 'application/json': ['.json'] } }],
-          });
-          const handle = Array.isArray(handles) ? handles[0] : handles;
-          if (handle === null || handle === undefined || typeof handle.getFile !== 'function') return;
-          await readImportFile(await handle.getFile());
-        } catch (error) {
-          if (isAbort(error)) return;
+        try { fileInputRef.current?.click?.(); } catch {
           if (mounted.current) setNotice({ kind: 'error', text: t('importReadFailed') });
         }
       };
@@ -1212,59 +1226,98 @@ window.__ModuleLoader__.load({
         }
       };
 
-      const exportNow = async () => {
+      const openExportDialog = () => {
         if (dirty) {
           setNotice({ kind: 'error', text: t('exportNeedsSave') });
           return;
         }
         setNotice(null);
-        setExporting(true);
-        const suggestedName = `dsh-variable-${exportTimestamp()}.json`;
-        let hostFailure = null;
+        setExportDialog({
+          filename: `dsh-variable-${exportTimestamp()}.json`,
+          busy: false,
+          error: null,
+        });
+      };
+
+      const closeExportDialog = () => {
+        if (exportDialog?.busy === true) return;
+        setExportDialog(null);
+      };
+
+      const confirmExportDialog = async () => {
+        if (exportDialog === null || exportDialog.busy === true) return;
+        const filename = normalizeExportName(exportDialog.filename);
+        if (filename === null) {
+          setExportDialog({ ...exportDialog, error: t('exportFilenameInvalid') });
+          return;
+        }
+        setExportDialog({ ...exportDialog, filename, busy: true, error: null });
+        let fallback = false;
         try {
-          let handle = null;
-          const picker = pickerFunction('showSaveFilePicker');
-          if (picker !== null) {
-            try {
-              handle = await picker({
-                suggestedName,
-                types: [{ description: 'JSON', accept: { 'application/json': ['.json'] } }],
-              });
-            } catch (error) {
-              if (isAbort(error)) return;
-              throw error;
+          const response = await fetch(EXPORT_API, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ filename }),
+          });
+          const data = await response.json().catch(() => null);
+          if (data?.ok === true) {
+            if (data.cancelled === true) {
+              if (mounted.current) {
+                setExportDialog((current) => (current === null
+                  ? null
+                  : { ...current, busy: false, error: null }));
+              }
+              return;
             }
+            if (mounted.current) setExportDialog(null);
+            const exportedPath = typeof data.path === 'string' ? data.path : filename;
+            setNotice({ kind: 'ok', text: t('exported', { name: exportedPath }) });
+            focus(noticeRef);
+            return;
           }
-          const response = await fetch(EXPORT_API, { credentials: 'same-origin', cache: 'no-store' });
-          const text = await response.text();
-          if (!response.ok) {
-            try {
-              const data = JSON.parse(text);
-              hostFailure = typeof data?.message === 'string' ? data.message : null;
-            } catch { /* keep the generic message */ }
-            throw new Error(hostFailure ?? 'export failed');
-          }
-          if (handle !== null) {
-            const writable = await handle.createWritable();
-            await writable.write(text);
-            await writable.close();
-            const name = typeof handle.name === 'string' && handle.name !== '' ? handle.name : suggestedName;
-            setNotice({ kind: 'ok', text: t('exported', { name }) });
+          if (response.status === 503 && data?.code === 'PICKER_UNAVAILABLE') {
+            fallback = true;
           } else {
-            downloadTextFile(text, suggestedName);
-            setNotice({ kind: 'ok', text: t('downloaded', { name: suggestedName }) });
+            const message = typeof data?.message === 'string' ? data.message : t('exportFailed');
+            if (mounted.current) {
+              setExportDialog((current) => (current === null
+                ? null
+                : { ...current, busy: false, error: message }));
+            }
+            return;
           }
+        } catch {
+          if (mounted.current) {
+            setExportDialog((current) => (current === null
+              ? null
+              : { ...current, busy: false, error: t('exportFailed') }));
+          }
+          return;
+        }
+        if (!fallback) return;
+        // Remote/browser hosts without a native chooser keep a safe download
+        // fallback; the desktop Host uses the directory chooser above.
+        try {
+          const response = await fetch(EXPORT_API, { credentials: 'same-origin', cache: 'no-store' });
+          if (!response.ok) throw new Error('export failed');
+          const text = await response.text();
+          downloadTextFile(text, filename);
+          if (mounted.current) setExportDialog(null);
+          setNotice({ kind: 'ok', text: t('downloaded', { name: filename }) });
           focus(noticeRef);
-        } catch (error) {
-          if (isAbort(error)) return;
-          if (mounted.current) setNotice({ kind: 'error', text: hostFailure ?? t('exportFailed') });
-        } finally {
-          if (mounted.current) setExporting(false);
+        } catch {
+          if (mounted.current) {
+            setExportDialog((current) => (current === null
+              ? null
+              : { ...current, busy: false, error: t('exportFailed') }));
+          }
         }
       };
 
       const locked = saving || exporting || draft !== null || confirmRemove !== null
-        || confirmDiscard || groupDialog !== null || pendingImport !== null || status !== 'ready';
+        || confirmDiscard || groupDialog !== null || pendingImport !== null
+        || exportDialog !== null || status !== 'ready';
 
       const rowView = (item, index) => {
         return h('li', {
@@ -1596,6 +1649,52 @@ window.__ModuleLoader__.load({
           }, loading ? t('importing') : t('confirmImport')))));
       };
 
+      const exportDialogView = () => {
+        if (exportDialog === null) return null;
+        const busy = exportDialog.busy === true;
+        return h('div', {
+          className: 'dshv-mask', role: 'presentation', 'data-testid': 'export-mask',
+          onMouseDown: (event) => {
+            if (event.target === event.currentTarget && !busy) closeExportDialog();
+          },
+        },
+        h('div', {
+          className: 'dshv-dialog', role: 'dialog', 'aria-modal': 'true',
+          'aria-label': t('exportTitle'), 'data-testid': 'export-dialog',
+        },
+        h('div', { className: 'dshv-dialog-head' },
+          h('h3', { className: 'dshv-title' }, t('exportTitle')),
+          h('button', {
+            type: 'button', className: 'dshv-btn dshv-dialog-close', 'data-testid': 'export-close',
+            'aria-label': t('closeDialog'), disabled: busy, onClick: closeExportDialog,
+          }, '×')),
+        h('p', { className: 'dshv-hint' }, t('exportDialogHint')),
+        h('div', { className: 'dshv-form-grid' },
+          h('span', { className: 'dshv-form-label' }, t('exportFilenameLabel')),
+          h('div', { className: 'dshv-form-row' },
+            h('input', {
+              className: 'dshv-input', 'data-testid': 'export-filename', ref: exportNameRef,
+              value: exportDialog.filename, disabled: busy, autoComplete: 'off', spellCheck: false,
+              'aria-label': t('exportFilenameLabel'),
+              'aria-invalid': exportDialog.error ? 'true' : undefined,
+              onChange: (event) => setExportDialog({ ...exportDialog, filename: event.target.value, error: null }),
+            }))),
+        exportDialog.error
+          ? h('div', {
+            className: 'dshv-banner', 'data-kind': 'error', role: 'alert', 'data-testid': 'export-error',
+          }, exportDialog.error)
+          : null,
+        h('div', { className: 'dshv-dialog-actions' },
+          h('button', {
+            type: 'button', className: 'dshv-btn dshv-btn-compact', 'data-testid': 'cancel-export',
+            ref: exportCancelRef, disabled: busy, onClick: closeExportDialog,
+          }, t('cancel')),
+          h('button', {
+            type: 'button', className: 'dshv-btn dshv-btn-compact', 'data-variant': 'primary',
+            'data-testid': 'confirm-export', disabled: busy, onClick: confirmExportDialog,
+          }, busy ? t('exporting') : t('chooseExportDirectory')))));
+      };
+
       const banners = [];
       if (loadFailure !== null) {
         banners.push(h('div', {
@@ -1725,8 +1824,8 @@ window.__ModuleLoader__.load({
             h('button', {
               type: 'button', className: 'dshv-btn dshv-btn-compact', 'data-testid': 'export',
               disabled: locked || dirty, title: dirty ? t('exportNeedsSave') : undefined,
-              onClick: exportNow,
-            }, exporting ? t('exporting') : t('export')))),
+              onClick: openExportDialog,
+            }, t('export')))),
         h('p', { className: 'dshv-hint' }, t('hint')),
         h('p', { className: 'dshv-hint', 'data-testid': 'mode-note' }, t('modeNote')),
         banners,
@@ -1778,6 +1877,7 @@ window.__ModuleLoader__.load({
         discardView(),
         groupDialogView(),
         importConfirmView(),
+        exportDialogView(),
         body,
         pagerNode,
         h('input', {

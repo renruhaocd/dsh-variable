@@ -16,6 +16,9 @@
  *    change applies to the next model request without restarting the application.
  */
 
+import * as fs from 'node:fs/promises';
+import path from 'node:path';
+
 import {
   GLOBAL_GROUP_ID,
   LIMITS,
@@ -356,8 +359,79 @@ async function handlePost(ctx, config, request) {
 
 /** GET: the complete pretty-printed export document (contains secret values). */
 async function handleExport(ctx, config, request) {
-  if (request.method !== 'GET') {
-    return json(failure('METHOD_NOT_ALLOWED', '不支持的请求方法。'), 405);
+  if (request.method === 'POST') return await handleExportToDirectory(ctx, config, request);
+  if (request.method !== 'GET') return json(failure('METHOD_NOT_ALLOWED', '不支持的请求方法。'), 405);
+  let loaded;
+  try {
+    loaded = loadGroups(ctx, config);
+  } catch {
+    return json(failure('STORED_UNREADABLE', '读取变量配置失败，无法导出。'), 500);
+  }
+  if (loaded.loadError !== null) {
+    return json(failure('STORED_UNREADABLE', '已保存的变量配置无法读取，无法导出。'), 500);
+  }
+  const text = exportDocumentText(ctx, loaded.groups);
+  return new Response(text, {
+    status: 200,
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+    },
+  });
+}
+
+function exportDocumentText(ctx, groups) {
+  // Exported group names follow the live workspace titles, just like the page.
+  const liveNames = new Map(workspaceList(ctx).map((workspace) => [workspace.id, workspace.title]));
+  const named = groups.map((group) => (
+    group.kind === 'workspace' && liveNames.has(group.workspaceId)
+      ? { ...group, name: liveNames.get(group.workspaceId) }
+      : group
+  ));
+  return `${JSON.stringify(buildExportDocument(named), null, 2)}\n`;
+}
+
+function exportFilename(value) {
+  if (typeof value !== 'string') return null;
+  let name = value.trim();
+  if (name === '' || name.length > 200 || name === '.' || name === '..') return null;
+  if (/[<>:"/\\|?*\u0000-\u001f]/u.test(name)) return null;
+  if (!/\.json$/iu.test(name)) name += '.json';
+  return name;
+}
+
+function nativeDirectoryCapability(ctx) {
+  let picker;
+  try {
+    picker = ctx.get('directoryPicker');
+  } catch {
+    return null;
+  }
+  if (picker === undefined || typeof picker.capability !== 'function') return null;
+  try {
+    const capability = picker.capability();
+    return capability?.kind === 'native' && typeof capability.pick === 'function' ? capability : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * POST: ask for a directory with DSH's native directory picker, then write the
+ * export there. The filename comes from the page, so the user chooses both the
+ * name and the directory while the complete document never reaches the page in
+ * this primary path.
+ */
+async function handleExportToDirectory(ctx, config, request) {
+  let payload;
+  try {
+    payload = await request.json();
+  } catch {
+    return json(failure('BAD_REQUEST', '请求不是有效的 JSON。'), 400);
+  }
+  const filename = exportFilename(payload?.filename);
+  if (filename === null) {
+    return json(failure('INVALID_FILENAME', '导出文件名不合法，请使用不含路径分隔符的 .json 文件名。'), 400);
   }
   let loaded;
   try {
@@ -368,21 +442,39 @@ async function handleExport(ctx, config, request) {
   if (loaded.loadError !== null) {
     return json(failure('STORED_UNREADABLE', '已保存的变量配置无法读取，无法导出。'), 500);
   }
-  // Exported group names follow the live workspace titles, just like the page.
-  const liveNames = new Map(workspaceList(ctx).map((workspace) => [workspace.id, workspace.title]));
-  const groups = loaded.groups.map((group) => (
-    group.kind === 'workspace' && liveNames.has(group.workspaceId)
-      ? { ...group, name: liveNames.get(group.workspaceId) }
-      : group
-  ));
-  const text = `${JSON.stringify(buildExportDocument(groups), null, 2)}\n`;
-  return new Response(text, {
-    status: 200,
-    headers: {
-      'content-type': 'application/json; charset=utf-8',
-      'cache-control': 'no-store',
-    },
-  });
+  const capability = nativeDirectoryCapability(ctx);
+  if (capability === null) {
+    return json(failure('PICKER_UNAVAILABLE', '当前环境不支持原生目录选择。'), 503);
+  }
+  let directory;
+  try {
+    directory = await capability.pick(AbortSignal.timeout(10 * 60 * 1000));
+  } catch {
+    return json(failure('PICKER_UNAVAILABLE', '无法打开目录选择器。'), 503);
+  }
+  if (directory === null || directory === undefined) {
+    return json({ ok: true, cancelled: true });
+  }
+  if (typeof directory !== 'string' || !path.isAbsolute(directory)) {
+    return json(failure('EXPORT_FAILED', '导出失败：所选目录无效。'), 500);
+  }
+  try {
+    const info = await fs.stat(directory);
+    if (!info.isDirectory()) throw new Error('not a directory');
+  } catch {
+    return json(failure('EXPORT_FAILED', '导出失败：所选目录无法访问。'), 500);
+  }
+  const target = path.join(directory, filename);
+  const text = exportDocumentText(ctx, loaded.groups);
+  try {
+    await fs.writeFile(target, text, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+  } catch (error) {
+    if (error?.code === 'EEXIST') {
+      return json(failure('FILE_EXISTS', '所选目录中已存在同名文件，请更换文件名后重试。'), 409);
+    }
+    return json(failure('EXPORT_FAILED', '导出失败：无法写入所选目录。'), 500);
+  }
+  return json({ ok: true, cancelled: false, filename, path: target });
 }
 
 /** POST: validate a complete exported document and overwrite every group. */
@@ -463,7 +555,8 @@ export function apply(ctx, config = {}) {
     scope.effect(
       () => scope.connection.fetch.register({
         path: EXPORT_ROUTE_PATH,
-        methods: ['GET'],
+        methods: ['GET', 'POST'],
+        requestBody: 'buffered',
         fetch: (request) => handleExportRequest(ctx, config, request),
       }),
       'dsh-variable: export route',
