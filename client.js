@@ -771,6 +771,8 @@ window.__ModuleLoader__.load({
           setLimits({ ...DEFAULT_LIMITS, ...data.limits });
         }
         setRowErrors({});
+        setConfirmRemove(null);
+        setDeleteGroupTarget(null);
         setLoadFailure(null);
         setStatus('ready');
       }, []);
