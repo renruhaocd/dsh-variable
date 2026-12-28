@@ -64,6 +64,7 @@ window.__ModuleLoader__.load({
 .dshv-group-title-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .dshv-group-title { font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .dshv-group-tag { font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary); border: 1px solid var(--dsw-alias-border-l1); border-radius: 999px; padding: 0 8px; white-space: nowrap; flex: none; }
+.dshv-group-actions { display: flex; align-items: center; gap: 8px; flex: none; flex-wrap: wrap; }
 .dshv-group-switch-wrap { display: flex; align-items: center; gap: 8px; flex: none; font-size: 13px; color: var(--dsw-alias-label-secondary); }
 .dshv-group-note { font-size: 12px; color: var(--dsw-alias-label-secondary); }
 .dshv-group-note[data-kind="warn"] { color: var(--dsw-alias-state-warn-primary); }
@@ -151,19 +152,24 @@ window.__ModuleLoader__.load({
         noWorkspaces: '没有可以新建分组的工作区。',
         groupLimitReached: '分组数量已达上限（{max} 个）。',
         createGroup: '新建分组',
+        deleteGroup: '删除分组',
+        deleteGroupTitle: '删除分组',
+        deleteGroupQuestion: '确定删除工作区分组「{name}」及其中的 {count} 条变量吗？',
+        deleteGroupHint: '确认后该分组会从当前配置中移除，仍需点击「保存」才会持久化；取消或按 Esc 保留分组。',
+        confirmDeleteGroup: '确认删除分组',
         groupEnabled: '启用分组',
         groupEnabledFor: '启用分组 {name}',
         groupDisabledNote: '分组已停用：组内变量均不会注入，单个变量的开关保持不变。',
         groupMissingNote: '该工作区当前不存在：配置已保留，但不会生效。',
         groupUnavailableSuffix: '（工作区不存在）',
         unnamedWorkspace: '未命名工作区',
-        importConfirmTitle: '覆盖导入',
-        importConfirmText: '将使用导入文件「{name}」覆盖当前全部变量配置，包括默认分组、所有工作区分组及各分组和变量的开关状态。',
-        importConfirmReplace: '这是覆盖导入，不是合并：现有变量和分组将被完全替换，且无法撤销。',
-        importConfirmUnsaved: '当前尚未保存的修改也会被丢弃。',
-        confirmImport: '确认覆盖导入',
-        imported: '已覆盖导入，新的变量配置已保存并立即生效。',
-        importFailed: '导入失败，未能确认结果；当前配置未被覆盖，请重试。',
+        importConfirmTitle: '合并导入',
+        importConfirmText: '将把导入文件「{name}」追加合并到当前变量配置：保留现有分组和变量，导入的分组开关会更新匹配的分组。',
+        importConfirmReplace: '同名变量以导入文件为准（值、类型、说明和启用状态都会更新）；文件中没有的现有变量不会被删除，新的变量会追加到所属分组。',
+        importConfirmUnsaved: '当前尚未保存的修改会先被放弃，随后保存合并结果。',
+        confirmImport: '确认合并导入',
+        imported: '已完成合并导入，新的变量配置已保存并立即生效。',
+        importFailed: '导入失败，未能确认结果；当前配置未被修改，请重试。',
         importReadFailed: '读取所选文件失败。',
         importTooLarge: '导入文件过大，无法读取。',
         exportNeedsSave: '请先保存或放弃未保存的修改，再导出。',
@@ -297,19 +303,24 @@ window.__ModuleLoader__.load({
         noWorkspaces: 'No workspace is available for a new group.',
         groupLimitReached: 'The group limit ({max}) has been reached.',
         createGroup: 'Create group',
+        deleteGroup: 'Delete group',
+        deleteGroupTitle: 'Delete group',
+        deleteGroupQuestion: 'Delete workspace group "{name}" and its {count} variable(s)?',
+        deleteGroupHint: 'After confirmation the group is removed from this page; click Save to persist the deletion. Cancel or press Esc to keep it.',
+        confirmDeleteGroup: 'Delete group',
         groupEnabled: 'Enable group',
         groupEnabledFor: 'Enable group {name}',
         groupDisabledNote: 'Group disabled: none of its variables are injected, while each variable keeps its own switch state.',
         groupMissingNote: 'This workspace does not currently exist: its configuration is retained but will not take effect.',
         groupUnavailableSuffix: ' (workspace missing)',
         unnamedWorkspace: 'Unnamed workspace',
-        importConfirmTitle: 'Overwrite import',
-        importConfirmText: 'Import file "{name}" will overwrite the entire variable configuration: the default group, every workspace group, and all group and variable switches.',
-        importConfirmReplace: 'This is an overwrite import, not a merge: existing variables and groups are replaced completely and cannot be restored here.',
-        importConfirmUnsaved: 'Unsaved edits in this page will also be discarded.',
-        confirmImport: 'Overwrite import',
-        imported: 'Overwrite import completed. The new configuration was saved and applies immediately.',
-        importFailed: 'Import failed and its result could not be confirmed; the current configuration was not overwritten. Try again.',
+        importConfirmTitle: 'Merge import',
+        importConfirmText: 'Import file "{name}" will be appended and merged into the current variable configuration: existing groups and variables are kept, while imported group switches update matching groups.',
+        importConfirmReplace: 'For matching variable names the imported variable wins (value, type, description and enabled state are updated). Existing variables absent from the file are kept, and new variables are appended to their group.',
+        importConfirmUnsaved: 'Unsaved edits in this page will be discarded before the merged result is saved.',
+        confirmImport: 'Merge import',
+        imported: 'Merge import completed. The merged configuration was saved and applies immediately.',
+        importFailed: 'Import failed and its result could not be confirmed; the current configuration was not changed. Try again.',
         importReadFailed: 'The selected file could not be read.',
         importTooLarge: 'The selected file is too large to read.',
         exportNeedsSave: 'Save or discard unsaved edits before exporting.',
@@ -703,6 +714,7 @@ window.__ModuleLoader__.load({
       const [rowErrors, setRowErrors] = useState({});
       const [confirmRemove, setConfirmRemove] = useState(null);
       const [confirmDiscard, setConfirmDiscard] = useState(false);
+      const [deleteGroupTarget, setDeleteGroupTarget] = useState(null);
       const [groupDialog, setGroupDialog] = useState(null);
       const [pendingImport, setPendingImport] = useState(null);
       const [exportDialog, setExportDialog] = useState(null);
@@ -714,6 +726,7 @@ window.__ModuleLoader__.load({
       const dialogRef = useRef(null);
       const confirmCancelRef = useRef(null);
       const discardCancelRef = useRef(null);
+      const deleteGroupCancelRef = useRef(null);
       const groupCancelRef = useRef(null);
       const importCancelRef = useRef(null);
       const exportCancelRef = useRef(null);
@@ -850,7 +863,22 @@ window.__ModuleLoader__.load({
         return () => document.removeEventListener('keydown', onKeyDown, true);
       }, [confirmDiscard]);
 
-      // The new-group chooser and the overwrite-import confirmation are dialogs
+      useEffect(() => {
+        if (deleteGroupTarget === null) return undefined;
+        focus(deleteGroupCancelRef);
+        if (typeof document === 'undefined') return undefined;
+        const onKeyDown = (event) => {
+          if (event.key === 'Escape') {
+            event.preventDefault();
+            event.stopPropagation();
+            setDeleteGroupTarget(null);
+          }
+        };
+        document.addEventListener('keydown', onKeyDown, true);
+        return () => document.removeEventListener('keydown', onKeyDown, true);
+      }, [deleteGroupTarget]);
+
+      // The new-group chooser and the merge-import confirmation are dialogs
       // too: Escape cancels them and their cancel button takes focus.
       useEffect(() => {
         if (groupDialog === null) return undefined;
@@ -1028,6 +1056,34 @@ window.__ModuleLoader__.load({
         setNotice(null);
         setConfirmRemove(null);
         setConfirmDiscard(false);
+      };
+
+      /** Ask before removing a workspace group and all of its variables. */
+      const askDeleteGroup = (groupId) => {
+        setNotice(null);
+        setConfirmRemove(null);
+        setDeleteGroupTarget(groupId);
+      };
+
+      /** Remove the confirmed workspace group from the local draft (pending Save). */
+      const confirmDeleteGroupNow = () => {
+        if (deleteGroupTarget === null) return;
+        const target = groups.find((group) => group.id === deleteGroupTarget);
+        if (target === undefined || target.kind === 'global') {
+          setDeleteGroupTarget(null);
+          return;
+        }
+        setGroups((currentGroups) => currentGroups.filter((group) => group.id !== deleteGroupTarget));
+        setSelectedGroupId('global');
+        setSearch('');
+        setPage(1);
+        setRowErrors({});
+        setDirty(true);
+        setNotice(null);
+        setConfirmRemove(null);
+        setConfirmDiscard(false);
+        setDeleteGroupTarget(null);
+        focus(addRef);
       };
 
       const save = async () => {
@@ -1316,7 +1372,7 @@ window.__ModuleLoader__.load({
       };
 
       const locked = saving || exporting || draft !== null || confirmRemove !== null
-        || confirmDiscard || groupDialog !== null || pendingImport !== null
+        || confirmDiscard || deleteGroupTarget !== null || groupDialog !== null || pendingImport !== null
         || exportDialog !== null || status !== 'ready';
 
       const rowView = (item, index) => {
@@ -1609,6 +1665,39 @@ window.__ModuleLoader__.load({
           }, t('createGroup')))));
       };
 
+      const groupDeleteView = () => {
+        if (deleteGroupTarget === null) return null;
+        const target = groups.find((group) => group.id === deleteGroupTarget);
+        if (target === undefined || target.kind === 'global') return null;
+        const name = groupDisplayName(t, target);
+        return h('div', {
+          className: 'dshv-mask', role: 'presentation', 'data-testid': 'delete-group-mask',
+          onMouseDown: (event) => { if (event.target === event.currentTarget) setDeleteGroupTarget(null); },
+        },
+        h('div', {
+          className: 'dshv-dialog', role: 'dialog', 'aria-modal': 'true',
+          'aria-label': t('deleteGroupTitle'), 'data-testid': 'delete-group-dialog',
+        },
+        h('div', { className: 'dshv-dialog-head' },
+          h('h3', { className: 'dshv-title' }, t('deleteGroupTitle')),
+          h('button', {
+            type: 'button', className: 'dshv-btn dshv-dialog-close', 'data-testid': 'delete-group-close',
+            'aria-label': t('closeDialog'), onClick: () => setDeleteGroupTarget(null),
+          }, '×')),
+        h('p', { className: 'dshv-hint', 'data-testid': 'delete-group-question' },
+          t('deleteGroupQuestion', { name, count: target.variables.length })),
+        h('p', { className: 'dshv-hint' }, t('deleteGroupHint')),
+        h('div', { className: 'dshv-dialog-actions' },
+          h('button', {
+            type: 'button', className: 'dshv-btn dshv-btn-compact', 'data-testid': 'cancel-delete-group',
+            ref: deleteGroupCancelRef, onClick: () => setDeleteGroupTarget(null),
+          }, t('cancel')),
+          h('button', {
+            type: 'button', className: 'dshv-btn dshv-btn-compact', 'data-variant': 'danger',
+            'data-testid': 'confirm-delete-group', onClick: confirmDeleteGroupNow,
+          }, t('confirmDeleteGroup')))));
+      };
+
       const importConfirmView = () => {
         if (pendingImport === null) return null;
         const loading = pendingImport.loading === true;
@@ -1801,15 +1890,22 @@ window.__ModuleLoader__.load({
             : h('div', {
               className: 'dshv-group-note', 'data-kind': 'warn', 'data-testid': 'group-disabled-note',
             }, t('groupDisabledNote'))),
-        h('div', { className: 'dshv-group-switch-wrap' },
-          h('span', null, t('groupEnabled')),
-          h('button', {
-            type: 'button', className: 'dshv-switch', role: 'switch',
-            'aria-checked': activeGroup.enabled ? 'true' : 'false',
-            'aria-label': t('groupEnabledFor', { name: activeGroupName }),
-            title: t('groupEnabled'), 'data-testid': 'group-toggle',
-            disabled: locked, onClick: () => toggleGroup(activeGroup.id),
-          }, h('span', { className: 'dshv-switch-thumb' }))))
+        h('div', { className: 'dshv-group-actions' },
+          h('div', { className: 'dshv-group-switch-wrap' },
+            h('span', null, t('groupEnabled')),
+            h('button', {
+              type: 'button', className: 'dshv-switch', role: 'switch',
+              'aria-checked': activeGroup.enabled ? 'true' : 'false',
+              'aria-label': t('groupEnabledFor', { name: activeGroupName }),
+              title: t('groupEnabled'), 'data-testid': 'group-toggle',
+              disabled: locked, onClick: () => toggleGroup(activeGroup.id),
+            }, h('span', { className: 'dshv-switch-thumb' }))),
+          activeGroup.kind === 'workspace'
+            ? h('button', {
+              type: 'button', className: 'dshv-btn dshv-btn-compact', 'data-variant': 'danger',
+              'data-testid': 'delete-group', disabled: locked, onClick: () => askDeleteGroup(activeGroup.id),
+            }, t('deleteGroup'))
+            : null))
         : null;
 
       return h('div', { className: 'dshv-root', 'data-testid': 'root' },
@@ -1876,6 +1972,7 @@ window.__ModuleLoader__.load({
         confirmView(),
         discardView(),
         groupDialogView(),
+        groupDeleteView(),
         importConfirmView(),
         exportDialogView(),
         body,

@@ -1036,7 +1036,7 @@ test('discard summary includes group-level changes without exposing values', asy
   await page.restore();
 });
 
-test('import asks for overwrite confirmation, cancels safely and replaces everything on confirm', async () => {
+test('import asks for merge confirmation, cancels safely and appends everything on confirm', async () => {
   const exportedText = (await createHost({
     config: {
       variables: JSON.stringify({
@@ -1077,11 +1077,13 @@ test('import asks for overwrite confirmation, cancels safely and replaces everyt
     });
     assert.ok(byTestId(tree, 'import-confirm'));
     assert.equal(byTestId(tree, 'import-confirm').props.role, 'dialog');
+    assert.equal(byTestId(tree, 'import-confirm').props['aria-label'], '合并导入');
     assert.match(textOf(byTestId(tree, 'import-confirm-text')), /backup\.json/);
-    assert.match(textOf(byTestId(tree, 'import-confirm-text')), /覆盖当前全部变量配置/);
-    assert.match(textOf(byTestId(tree, 'import-confirm')), /不是合并/);
-    assert.match(textOf(byTestId(tree, 'import-confirm')), /尚未保存的修改也会被丢弃/);
-    assert.equal(textOf(byTestId(tree, 'confirm-import')), '确认覆盖导入');
+    assert.match(textOf(byTestId(tree, 'import-confirm-text')), /追加合并到当前变量配置/);
+    assert.match(textOf(byTestId(tree, 'import-confirm-text')), /保留现有分组和变量/);
+    assert.match(textOf(byTestId(tree, 'import-confirm')), /同名变量以导入文件为准/);
+    assert.match(textOf(byTestId(tree, 'import-confirm')), /尚未保存的修改会先被放弃/);
+    assert.equal(textOf(byTestId(tree, 'confirm-import')), '确认合并导入');
     assert.equal(savedGlobal(host)[0].name, 'old_var', 'nothing is imported before confirmation');
 
     byTestId(tree, 'cancel-import').props.onClick();
@@ -1099,12 +1101,13 @@ test('import asks for overwrite confirmation, cancels safely and replaces everyt
     tree = await page.harness.settle();
     assert.equal(byTestId(tree, 'import-confirm'), undefined);
     assert.equal(byTestId(tree, 'unsaved'), undefined);
-    assert.match(textOf(byTestId(tree, 'notice')), /已覆盖导入/);
+    assert.match(textOf(byTestId(tree, 'notice')), /已完成合并导入/);
 
     const saved = JSON.parse(host.saved());
     assert.equal(saved.global.enabled, true);
-    assert.deepEqual(saved.global.variables.map((item) => item.name), ['global_new', 'api_token']);
-    assert.equal(saved.global.variables[1].value, SECRET);
+    assert.deepEqual(saved.global.variables.map((item) => item.name), ['old_var', 'global_new', 'api_token']);
+    assert.equal(saved.global.variables[0].value, 'OLD', 'the existing variable absent from the import is kept');
+    assert.equal(saved.global.variables[2].value, SECRET);
     assert.equal(saved.workspaces[0].enabled, false);
     assert.equal(saved.workspaces[0].variables[0].name, 'alpha_var');
     assert.equal(saved.workspaces[1].workspaceId, 'gone');
@@ -1138,7 +1141,7 @@ test('an invalid import keeps the dialog open with an error and leaves the store
     tree = await page.harness.settle();
     assert.ok(byTestId(tree, 'import-confirm'));
     assert.match(textOf(byTestId(tree, 'import-error')), /不是有效的 JSON/);
-    assert.equal(textOf(byTestId(tree, 'confirm-import')), '确认覆盖导入');
+    assert.equal(textOf(byTestId(tree, 'confirm-import')), '确认合并导入');
     assert.equal(savedGlobal(host)[0].name, 'old_var');
     assert.equal(JSON.parse(host.saved()).length, 1, 'the previously stored legacy configuration is unchanged');
     byTestId(tree, 'cancel-import').props.onClick();
@@ -1279,5 +1282,77 @@ test('export is disabled while edits are unsaved and becomes available after dis
   byTestId(tree, 'confirm-discard').props.onClick();
   tree = await page.harness.settle();
   assert.equal(byTestId(tree, 'export').props.disabled, false);
+  await page.restore();
+});
+
+test('deleting a workspace group asks first, removes it from the draft and persists only after Save', async () => {
+  const entry = (name, value) => ({ name, type: 'string', value, description: '', enabled: true });
+  const host = createHost({
+    config: {
+      variables: JSON.stringify({
+        version: 2,
+        global: { enabled: true, variables: [entry('global_var', 'G')] },
+        workspaces: [
+          {
+            workspaceId: 'alpha', name: 'Alpha Snapshot', enabled: true,
+            variables: [entry('alpha_one', 'A1'), entry('alpha_two', 'A2')],
+          },
+          {
+            workspaceId: 'beta', name: 'Beta Snapshot', enabled: true,
+            variables: [entry('beta_one', 'B1')],
+          },
+        ],
+      }),
+    },
+    workspaces: [
+      { id: 'alpha', title: 'Alpha Project', sessions: ['s-alpha'] },
+      { id: 'beta', title: 'Beta Project', sessions: ['s-beta'] },
+    ],
+  });
+  const page = mountPage({ fetchImpl: fetchFromHost(host) });
+  let tree = await page.harness.settle();
+  assert.equal(byTestId(tree, 'delete-group'), undefined, 'the default group cannot be deleted');
+
+  tree = await switchGroup(page, tree, 'ws:alpha');
+  assert.equal(rows(tree).length, 2);
+  assert.equal(textOf(byTestId(tree, 'delete-group')), '删除分组');
+  byTestId(tree, 'delete-group').props.onClick();
+  tree = await page.harness.settle();
+  assert.equal(byTestId(tree, 'delete-group-dialog').props.role, 'dialog');
+  assert.match(textOf(byTestId(tree, 'delete-group-question')), /Alpha Project/);
+  assert.match(textOf(byTestId(tree, 'delete-group-question')), /2 条变量/);
+  assert.match(textOf(byTestId(tree, 'delete-group-dialog')), /仍需点击「保存」才会持久化/);
+  assert.equal(rows(tree).length, 2, 'nothing is removed before confirmation');
+  assert.equal(JSON.parse(host.saved()).workspaces.length, 2);
+
+  byTestId(tree, 'cancel-delete-group').props.onClick();
+  tree = await page.harness.settle();
+  assert.equal(byTestId(tree, 'delete-group-dialog'), undefined);
+  assert.equal(byTestId(tree, 'group-select').props.value, 'ws:alpha');
+  assert.equal(rows(tree).length, 2);
+  assert.equal(JSON.parse(host.saved()).workspaces.length, 2);
+
+  byTestId(tree, 'delete-group').props.onClick();
+  tree = await page.harness.settle();
+  byTestId(tree, 'confirm-delete-group').props.onClick();
+  tree = await page.harness.settle();
+  assert.equal(byTestId(tree, 'delete-group-dialog'), undefined);
+  assert.equal(byTestId(tree, 'group-select').props.value, 'global');
+  assert.deepEqual(
+    findAll(byTestId(tree, 'group-select'), (element) => element.type === 'option').map((option) => textOf(option)),
+    ['全局（默认）', 'Beta Project'],
+  );
+  assert.deepEqual(rows(tree).map((_, index) => nameOfRow(tree, index)), ['global_var']);
+  assert.ok(byTestId(tree, 'unsaved'));
+  assert.deepEqual(JSON.parse(host.saved()).workspaces.map((group) => group.workspaceId), ['alpha', 'beta'],
+    'the stored configuration waits for Save');
+
+  byTestId(tree, 'save').props.onClick();
+  tree = await page.harness.settle();
+  assert.equal(byTestId(tree, 'unsaved'), undefined);
+  assert.deepEqual(JSON.parse(host.saved()).workspaces.map((group) => group.workspaceId), ['beta']);
+  const alphaPrompt = host.prompt({ session: { id: 's-alpha', header: { id: 's-alpha' } } });
+  assert.match(alphaPrompt, /global_var/);
+  assert.doesNotMatch(alphaPrompt, /alpha_one|alpha_two/);
   await page.restore();
 });

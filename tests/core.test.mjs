@@ -8,6 +8,7 @@ import {
   emptyGlobalGroup,
   filterIssuesForWorkspace,
   maskForClient,
+  mergeGroups,
   parseImportDocument,
   parseStoredConfig,
   parseStoredVariables,
@@ -505,4 +506,74 @@ test('a stored workspace group with no workspace survives loading as data', () =
   assert.equal(loaded.groups[1].name, 'Missing Project');
   assert.equal(loaded.groups[1].enabled, false);
   assert.equal(loaded.groups[1].variables[0].value, 'x');
+});
+
+test('merge import keeps existing items, updates matches and appends new groups and variables', () => {
+  const existing = groupConfig();
+  const originalShared = existing[0].variables.find((entry) => entry.name === 'shared').value;
+  const incoming = validateGroups([
+    {
+      id: 'global', kind: 'global', enabled: false,
+      variables: [
+        { name: 'shared', type: 'string', value: 'imported shared', description: 'updated', enabled: false },
+        { name: 'global_new', type: 'string', value: 'NEW', description: '', enabled: true },
+      ],
+    },
+    {
+      id: 'ws:alpha', kind: 'workspace', workspaceId: 'alpha', name: 'Imported Alpha', enabled: false,
+      variables: [
+        { name: 'token', type: 'secret', value: 'imported-secret', description: '', enabled: false },
+        { name: 'alpha_new', type: 'number', value: '9', description: '', enabled: true },
+      ],
+    },
+    {
+      id: 'ws:gamma', kind: 'workspace', workspaceId: 'gamma', name: 'Gamma Project', enabled: true,
+      variables: [{ name: 'gamma_only', type: 'string', value: 'G', description: '', enabled: true }],
+    },
+  ]).groups;
+  const merged = mergeGroups(existing, incoming);
+  assert.deepEqual(merged.map((group) => group.id), ['global', 'ws:alpha', 'ws:beta', 'ws:gamma']);
+
+  const global = merged.find((group) => group.kind === 'global');
+  assert.equal(global.enabled, false);
+  assert.deepEqual(global.variables.map((entry) => entry.name), ['region', 'shared', 'global_new']);
+  assert.equal(global.variables[1].value, 'imported shared');
+  assert.equal(global.variables[1].description, 'updated');
+  assert.equal(global.variables[1].enabled, false);
+  assert.equal(global.variables[0].value, 'global', 'an existing variable absent from the file is kept');
+
+  const alpha = merged.find((group) => group.workspaceId === 'alpha');
+  assert.equal(alpha.enabled, false);
+  assert.equal(alpha.name, 'Imported Alpha');
+  assert.deepEqual(alpha.variables.map((entry) => entry.name), ['token', 'shared', 'alpha_new']);
+  assert.equal(alpha.variables[0].value, 'imported-secret');
+  assert.equal(alpha.variables[0].enabled, false);
+  assert.equal(alpha.variables[1].value, 'from alpha', 'a variable omitted by the import keeps its existing value');
+
+  const beta = merged.find((group) => group.workspaceId === 'beta');
+  assert.equal(beta.enabled, false);
+  assert.equal(beta.variables[0].name, 'beta_only');
+  const gamma = merged.find((group) => group.workspaceId === 'gamma');
+  assert.equal(gamma.name, 'Gamma Project');
+  assert.equal(gamma.variables[0].value, 'G');
+
+  assert.equal(validateGroups(merged).ok, true);
+  assert.equal(existing[0].variables[1].value, originalShared, 'the merge must not mutate existing groups');
+  assert.equal(existing.length, 3);
+});
+
+test('merge import respects per-group variable limits', () => {
+  const existing = validateGroups([{
+    kind: 'global', variables: Array.from({ length: LIMITS.maxVariables }, (_, index) => ({
+      name: `existing_${index}`, type: 'string', value: 'x', description: '', enabled: true,
+    })),
+  }]).groups;
+  const incoming = validateGroups([{
+    kind: 'global', variables: [{ name: 'new_over_limit', type: 'string', value: 'y', description: '', enabled: true }],
+  }]).groups;
+  const merged = mergeGroups(existing, incoming);
+  assert.equal(merged[0].variables.length, LIMITS.maxVariables + 1);
+  const validated = validateGroups(merged);
+  assert.equal(validated.ok, false);
+  assert.equal(validated.errors[0].code, 'too_many_variables');
 });

@@ -591,7 +591,7 @@ export function parseStoredVariables(raw) {
 }
 
 /**
- * Validate an exported JSON document for overwrite import.
+ * Validate an exported JSON document for append/merge import.
  *
  * The returned errors carry codes, row positions and names only; a malformed
  * file never echoes its contents or any variable value.
@@ -640,6 +640,65 @@ export function parseImportDocument(text) {
     return { ok: false, groups: [], errors: [issue('stored_too_long')] };
   }
   return { ok: true, groups: validated.groups, errors: [] };
+}
+
+function mergedEntries(existing, incoming) {
+  const result = (Array.isArray(existing) ? existing : []).map((entry) => ({ ...entry }));
+  const byName = new Map(result.map((entry, index) => [entry.name, index]));
+  for (const entry of Array.isArray(incoming) ? incoming : []) {
+    const index = byName.get(entry.name);
+    if (index === undefined) {
+      byName.set(entry.name, result.length);
+      result.push({ ...entry });
+    } else {
+      result[index] = { ...entry };
+    }
+  }
+  return result;
+}
+
+/**
+ * Merge imported groups into the current configuration.
+ *
+ * Existing groups and variables not mentioned by the document are kept. A
+ * matching workspace group (by stable workspace id) updates its group switch;
+ * matching variable names are replaced by the imported variable, and new ones
+ * are appended in import order. The default group is always matched.
+ *
+ * @param {readonly object[]} existing - canonical current groups.
+ * @param {readonly object[]} incoming - canonical groups from the import.
+ * @returns {object[]} canonical groups before limit validation.
+ */
+export function mergeGroups(existing, incoming) {
+  const result = (Array.isArray(existing) ? existing : []).map((group) => ({
+    ...group,
+    variables: (Array.isArray(group.variables) ? group.variables : []).map((entry) => ({ ...entry })),
+  }));
+  const byId = new Map(result.map((group, index) => [group.id, index]));
+  for (const incomingGroup of Array.isArray(incoming) ? incoming : []) {
+    const index = byId.get(incomingGroup.id);
+    if (index === undefined) {
+      byId.set(incomingGroup.id, result.length);
+      result.push({
+        ...incomingGroup,
+        variables: (Array.isArray(incomingGroup.variables) ? incomingGroup.variables : [])
+          .map((entry) => ({ ...entry })),
+      });
+      continue;
+    }
+    const current = result[index];
+    result[index] = {
+      ...current,
+      // Imported switches and canonical metadata update a matched group; the
+      // existing order and every variable absent from the file stay untouched.
+      ...(current.kind === 'workspace' ? incomingGroup : {}),
+      id: current.id,
+      kind: current.kind,
+      enabled: incomingGroup.enabled !== false,
+      variables: mergedEntries(current.variables, incomingGroup.variables),
+    };
+  }
+  return result;
 }
 
 /**

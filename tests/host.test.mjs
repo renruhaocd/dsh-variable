@@ -642,14 +642,26 @@ test('export reports a cancelled directory choice and flags an unavailable nativ
   unavailable.dispose();
 });
 
-test('overwrite import replaces every group, preserves missing groups and applies immediately', async () => {
+test('merge import keeps existing groups, updates matching variables and appends new ones', async () => {
   const source = createHost({ config: { variables: GROUPED_PROMPT_CONFIG }, workspaces: WORKSPACES });
   const exported = await source.export();
   source.dispose();
 
   const target = createHost({
     config: {
-      variables: JSON.stringify([{ name: 'old', type: 'string', value: 'OLD', description: '', enabled: true }]),
+      variables: grouped({
+        global: [v('kept', 'KEEP'), v('shared', 'old-global'), v('global_only', 'OLD')],
+        workspaces: [
+          {
+            workspaceId: 'alpha', name: 'Alpha Snapshot', enabled: false,
+            variables: [v('local_only', 'LOCAL'), v('shared', 'old-alpha')],
+          },
+          {
+            workspaceId: 'local', name: 'Local Project', enabled: false,
+            variables: [v('local_var', 'LV')],
+          },
+        ],
+      }),
     },
     workspaces: [
       { id: 'alpha', title: 'Renamed Alpha', sessions: ['session-alpha'] },
@@ -663,17 +675,54 @@ test('overwrite import replaces every group, preserves missing groups and applie
   assert.equal(alpha.name, 'Renamed Alpha');
   assert.equal(alpha.enabled, true);
   const stored = JSON.parse(target.saved());
-  assert.equal(stored.global.variables.some((item) => item.name === 'old'), false);
-  assert.equal(stored.global.variables[0].value, 'GLOBAL');
-  assert.equal(stored.workspaces[0].variables[2].value, SECRET);
+  assert.deepEqual(stored.global.variables.map((item) => item.name), ['kept', 'shared', 'global_only', 'global_off']);
+  assert.equal(stored.global.variables[0].value, 'KEEP');
+  assert.equal(stored.global.variables[1].value, 'from-global');
+  assert.equal(stored.global.variables[2].value, 'GLOBAL');
+  assert.equal(stored.global.variables[3].enabled, false);
+  assert.deepEqual(stored.workspaces.map((group) => group.workspaceId), ['alpha', 'local', 'beta']);
+  const storedAlpha = stored.workspaces.find((group) => group.workspaceId === 'alpha');
+  assert.equal(storedAlpha.enabled, true, 'the imported switch updates the matching group');
+  assert.deepEqual(storedAlpha.variables.map((item) => item.name), ['local_only', 'shared', 'alpha_only', 'alpha_token']);
+  assert.equal(storedAlpha.variables[0].value, 'LOCAL');
+  assert.equal(storedAlpha.variables[1].value, 'from-alpha');
+  assert.equal(storedAlpha.variables[3].value, SECRET);
+  const local = stored.workspaces.find((group) => group.workspaceId === 'local');
+  assert.equal(local.enabled, false);
+  assert.equal(local.variables[0].value, 'LV', 'groups absent from the import file are preserved');
+  const beta = stored.workspaces.find((group) => group.workspaceId === 'beta');
+  assert.equal(beta.name, 'Beta Local');
+  assert.equal(beta.variables[0].value, 'BETA');
 
   const prompt = target.prompt({ session: session('session-alpha') });
+  assert.match(prompt, /- kept \(string\) = "KEEP"/);
   assert.match(prompt, /- global_only \(string\) = "GLOBAL"/);
   assert.match(prompt, /- alpha_only \(string\) = "ALPHA"/);
+  assert.match(prompt, /- local_only \(string\) = "LOCAL"/);
   assert.match(prompt, /- shared \(string\) = "from-alpha"/);
-  assert.doesNotMatch(prompt, /"OLD"/);
-  assert.doesNotMatch(prompt, /beta_only/);
+  assert.doesNotMatch(prompt, /"OLD"|"old-alpha"|"old-global"|beta_only|local_var/);
   target.dispose();
+});
+
+test('merge import refuses to exceed a group limit and keeps the stored configuration', async () => {
+  const many = Array.from({ length: 100 }, (_, index) => v(`existing_${index}`, 'x'));
+  const host = createHost({
+    config: {
+      variables: grouped({ global: many }),
+    },
+    workspaces: WORKSPACES,
+  });
+  const extra = (await createHost({
+    config: { variables: grouped({ global: [v('one_more', 'y')] }) },
+    workspaces: WORKSPACES,
+  }).export()).text;
+  const refused = await host.import(extra);
+  assert.equal(refused.status, 400);
+  assert.equal(refused.data.code, 'IMPORT_INVALID');
+  assert.equal(refused.data.errors[0].code, 'too_many_variables');
+  assert.equal(JSON.parse(host.saved()).global.variables.length, 100);
+  assert.equal(JSON.parse(host.saved()).global.variables[0].name, 'existing_0');
+  host.dispose();
 });
 
 test('an invalid import is refused without changing the stored configuration or echoing values', async () => {
